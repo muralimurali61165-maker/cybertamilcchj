@@ -630,6 +630,13 @@ VIEWS.settings = async () => {
         <label>Brand name<input name="brandName" value="${esc(s.brandName)}"></label>
         <label>Currency code<input name="currency" value="${esc(s.currency)}" placeholder="INR / USD"></label>
         <label>Revenue per verified join (for ROAS)<input name="revenuePerJoin" type="number" step="0.01" min="0" value="${s.revenuePerJoin}"></label>
+        <label>Telegram Join Method
+          <select name="joinMode">
+            <option value="direct" ${s.joinMode !== 'request' ? 'selected' : ''}>Direct Join — click pannina udane join (Ads-ku best ✅)</option>
+            <option value="request" ${s.joinMode === 'request' ? 'selected' : ''}>Join Request — Admin approve pannina dhaan join</option>
+          </select></label>
+        <p class="muted">Join Request mode-la user request anuppuvan, Telegram Channels page-la nee Approve pannina dhaan
+        channel-kulla varuvan, conversion-um appodhaan count aagum. Tracking rendu mode-layum exact-a work aagum.</p>
         <div class="actions"><button class="btn primary" type="submit">Save Settings</button></div>
       </form>
       <p class="muted">Public URL: <code>${esc(boot.publicUrl || location.origin)}</code>${boot.publicUrl ? '' : ' (set PUBLIC_URL env for webhooks & absolute URLs)'}<br>
