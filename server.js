@@ -394,6 +394,9 @@ const publicMeta = () => ({ pixelId: db.meta.pixelId, adAccountId: db.meta.adAcc
   capiStatus: db.meta.capiStatus, capiCheckedAt: db.meta.capiCheckedAt, capiMessage: db.meta.capiMessage,
   insightsSyncedAt: db.meta.insightsSyncedAt });
 
+const BOT_UA = /(bot|crawler|spider|facebookexternalhit|meta-external|headless|lighthouse|pingdom|uptimerobot|curl|wget|python-requests)/i;
+const isBotUa = (ua) => BOT_UA.test(String(ua || ''));
+
 /* ---------------- Telegram join/leave processing ---------------- */
 async function processTelegramUpdate(bot, update) {
   const handle = async (kind, payload) => {
@@ -420,9 +423,31 @@ async function processTelegramUpdate(bot, update) {
         { message: kind === 'join' ? `Verified join${click ? ' (attributed to click)' : ' (unattributed)'}` : 'Join request received', status: join.status });
       log('info', kind, `chat=${chatId} attributed=${!!click}`);
       if (kind === 'join') {
-        await sendCapiEvent({ eventName: db.meta.eventMap.join || 'CompleteRegistration',
-          eventId: 'join_' + join.id, sourceUrl: PUBLIC_URL, visitor,
-          customData: { content_name: channel ? channel.name : 'Telegram Channel', attribution: join.attribution } });
+        /* STRICT conversion rule: CompleteRegistration is sent ONLY for a join that
+           (a) Telegram confirmed via chat_member, (b) matches a unique one-time invite
+           link from a recorded landing-page click, (c) is not a repeat join by the
+           same Telegram user in this channel within 24h, and (d) still shows as a
+           member on a getChatMember re-check when that check succeeds.
+           Unattributed joins are recorded in the dashboard but never sent to Meta. */
+        const repeatJoin = db.joins.some((j) => j.id !== join.id && j.userHash === userHash && j.chatId === chatId &&
+          j.status === 'verified' && Date.now() - new Date(j.ts).getTime() < 24 * 3600 * 1000);
+        let stillMember = null;
+        if (user.id) {
+          try { const m = await tg(bot, 'getChatMember', { chat_id: chatId, user_id: user.id });
+            stillMember = ['member', 'administrator', 'creator', 'restricted'].includes(m.status);
+          } catch (e) { log('warn', 'member_recheck_failed', String(e.message).slice(0, 200)); }
+        }
+        join.membershipRecheck = stillMember === null ? 'unavailable' : (stillMember ? 'member' : 'not_member');
+        if (!click || !visitor) { join.capiStatus = 'blocked_unattributed'; log('warn', 'capi_join_blocked', 'unattributed join not sent to Meta'); }
+        else if (repeatJoin) { join.capiStatus = 'blocked_repeat_join_24h'; log('warn', 'capi_join_blocked', 'repeat join within 24h not sent to Meta'); }
+        else if (stillMember === false) { join.capiStatus = 'blocked_not_member_on_recheck'; log('warn', 'capi_join_blocked', 'getChatMember re-check says not a member'); }
+        else {
+          join.capiStatus = 'sent';
+          await sendCapiEvent({ eventName: db.meta.eventMap.join || 'CompleteRegistration',
+            eventId: 'join_' + join.id, sourceUrl: PUBLIC_URL, visitor,
+            customData: { content_name: channel ? channel.name : 'Telegram Channel', attribution: join.attribution } });
+        }
+        save();
       }
     } else if (kind === 'leave') {
       db.leaves.unshift({ id: uid('leave_'), ts: nowISO(), chatId, channelId: channel ? channel.id : null,
@@ -610,13 +635,26 @@ async function handleRequest(req, res) {
           referrer: '', consent: false, eventId: uid('pv_'), implicit: true };
         db.visitors.unshift(visitor);
       }
+      const ua = String(req.headers['user-agent'] || '');
+      const botClick = isBotUa(ua);
+      /* Duplicate-click guard: same visitor re-clicking within 60s reuses the first
+         click/invite and does NOT fire a second Lead event. */
+      const recentClick = db.clicks.find((c) => c.visitorId === visitor.id && c.pageId === page.id && !c.invalid &&
+        Date.now() - new Date(c.ts).getTime() < 60000);
+      if (recentClick && !botClick) {
+        const dupUrl = recentClick.inviteLink || (channel && channel.inviteLink) ||
+          (channel && channel.username ? 'https://t.me/' + channel.username.replace('@', '') : page.fallbackUrl || 'https://telegram.org');
+        return sendJSON(res, 200, { clickId: recentClick.id, eventId: recentClick.eventId,
+          pixelEvent: db.meta.eventMap.click || 'Lead', redirectUrl: dupUrl, duplicate: true });
+      }
       const eventId = uid('lead_');
       const click = { id: uid('clk_'), visitorId: visitor.id, pageId: page.id, ts: nowISO(),
-        utm: visitor.utm || b.utm || {}, inviteLink: '', inviteError: '', eventId };
+        utm: visitor.utm || b.utm || {}, inviteLink: '', inviteError: '', eventId,
+        invalid: botClick ? 'bot_user_agent' : '' };
       let redirectUrl = '';
       /* Exact attribution: one-time invite link unique to this click.
          Telegram returns this invite_link in the chat_member update when the user joins. */
-      if (bot && channel && channel.chatId) {
+      if (bot && channel && channel.chatId && !botClick) {
         try {
           const invite = await tg(bot, 'createChatInviteLink', { chat_id: channel.chatId,
             name: click.id.slice(0, 32), member_limit: 1,
@@ -631,7 +669,7 @@ async function handleRequest(req, res) {
       }
       db.clicks.unshift(click); save();
       broadcast('click', { message: `Telegram CTA click on ${page.name}`, status: 'click' });
-      { const cp = sendCapiEvent({ eventName: db.meta.eventMap.click || 'Lead', eventId,
+      if (!botClick && visitor.consent) { const cp = sendCapiEvent({ eventName: db.meta.eventMap.click || 'Lead', eventId,
         sourceUrl: (PUBLIC_URL || '') + '/p/' + page.slug, visitor,
         customData: { content_name: page.name, channel: channel ? channel.name : '' } }).catch(() => {});
         if (IS_SERVERLESS) await cp; }
@@ -750,6 +788,8 @@ async function handleRequest(req, res) {
             m.metaClicks && m.visitors < m.metaClicks ? `${m.metaClicks - m.visitors} Meta clicks never reached/recorded on the landing page (accidental clicks, slow load, ad-blockers).` : null,
             m.unattributedJoins ? `${m.unattributedJoins} verified joins could not be matched to a click (joined via public link / forwarded invite).` : null,
             m.capiFailed ? `${m.capiFailed} CAPI events failed — check CAPI Event Logs and retry.` : null,
+            (() => { const leads = db.capiEvents.filter((e) => inRange(e.ts, r) && e.eventName === (db.meta.eventMap.click || 'Lead') && e.status === 'sent' && !e.test).length;
+              return leads > m.verifiedJoins ? `${leads} click (Lead) events vs ${m.verifiedJoins} verified joins. If Ads Manager "Website leads" matches the Lead count, the ad set is optimising for clicks — set its conversion event to CompleteRegistration so Meta optimises for verified joins only.` : null; })(),
             !db.meta.insightsSyncedAt ? 'Meta spend not synced yet — connect Ad Account + Ads token and run Sync in Pixel & CAPI Settings.' : null
           ].filter(Boolean) });
       }
