@@ -7,7 +7,8 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Request failed (' + res.status + ')');
+  if (!res.ok) { const e = new Error(data.error || 'Request failed (' + res.status + ')');
+    e.explain = data.explain || null; e.steps = data.steps || null; throw e; }
   return data;
 }
 function toast(msg, err = false) {
@@ -63,13 +64,16 @@ const NAV = [
   ['ANALYTICS & TRACKING', [['dashboard', '▦', 'Dashboard & Funnel'], ['campaigns', '◎', 'Campaign Breakdown'],
     ['meta-actual', '⇄', 'Meta vs Actual'], ['journeys', '🧭', 'User Journeys']]],
   ['MANAGEMENT', [['pages', '▤', 'Landing Pages'], ['bots', '🤖', 'Telegram Bots'], ['channels', '📣', 'Telegram Channels']]],
-  ['INTEGRATIONS & SYSTEM', [['pixel', '∞', 'Pixel & CAPI Settings'], ['capi-logs', '☁', 'CAPI Event Logs'],
+  ['META MANAGEMENT', [['facebook', 'f', 'Facebook Connect'], ['pixel', '∞', 'Pixel & CAPI Settings'],
+    ['audiences', '👥', 'Audiences'], ['capi-logs', '☁', 'CAPI Event Logs']]],
+  ['INTEGRATIONS & SYSTEM', [['diagnostics', '🧠', 'Smart Diagnostics'], ['media', '🎬', 'Media Library'],
     ['url-builder', '🔗', 'Campaign URL Builder'], ['reports', '📊', 'Reports & Analytics'], ['settings', '⚙', 'System Settings']]]
 ];
 const TITLES = { dashboard: 'Dashboard & Attribution Funnel', campaigns: 'Campaign Breakdown', 'meta-actual': 'Meta vs Actual',
   journeys: 'User Journeys', pages: 'Landing Pages', bots: 'Telegram Bots', channels: 'Telegram Channels',
   pixel: 'Pixel & CAPI Settings', 'capi-logs': 'CAPI Event Logs', 'url-builder': 'Campaign URL Builder',
-  reports: 'Reports & Analytics', settings: 'System Settings' };
+  reports: 'Reports & Analytics', settings: 'System Settings', diagnostics: 'Smart Diagnostics 🧠',
+  facebook: 'Facebook Connect', media: 'Media Library', audiences: 'Audiences' };
 function renderNav() {
   $('#nav').innerHTML = NAV.map(([group, items]) =>
     `<div class="nav-group">${group}</div>` + items.map(([key, icon, label]) =>
@@ -482,6 +486,7 @@ VIEWS.pixel = async () => {
     <label class="full">Ads Access Token for spend sync — needs ads_read ${meta.hasAdsToken ? '(saved ✓ — paste to replace)' : '(optional; CAPI token is tried if empty)'}
       <input name="adsToken" type="password" placeholder="EAAB…" autocomplete="off"></label>
     <label>Business ID<input name="businessId" value="${esc(meta.businessId)}" placeholder="Optional"></label>
+    <label>Domain Verification Code<input name="domainVerifyCode" value="${esc(meta.domainVerifyCode || '')}" placeholder="facebook-domain-verification code (optional)"></label>
     <label>Test Event Code<input name="testEventCode" value="${esc(meta.testEventCode)}" placeholder="TEST12345 (Events Manager → Test Events)"></label>
     <label>PageView event<select name="evPageView">${evOptions.map((o) => `<option ${o.value === meta.eventMap.pageView ? 'selected' : ''}>${o.value}</option>`).join('')}</select></label>
     <label>Telegram click event<select name="evClick">${evOptions.map((o) => `<option ${o.value === meta.eventMap.click ? 'selected' : ''}>${o.value}</option>`).join('')}</select></label>
@@ -493,6 +498,8 @@ VIEWS.pixel = async () => {
     <button class="btn green" type="button" id="testCapiBtn">Send Test Event</button>
     <button class="btn" type="button" id="syncBtn">Sync Meta Insights (30d)</button>
     <button class="btn" type="button" onclick="go('capi-logs')">View CAPI Logs</button>
+    <button class="btn" type="button" id="verifyPixelBtn">✓ Verify Pixel with Meta</button>
+    <button class="btn" type="button" id="verifyAccBtn">✓ Verify Ad Account</button>
   </div></form>
   <p class="muted">Where to get these: Meta Events Manager → your Pixel → Settings → Conversions API → Generate access token.
   Ad Account ID is in Ads Manager (act_…). For spend sync, create a System User token in Business Settings with <code>ads_read</code>.</p></div>`;
@@ -503,6 +510,7 @@ VIEWS.pixel = async () => {
         pixelId: fd.get('pixelId'), adAccountId: fd.get('adAccountId'), businessId: fd.get('businessId'),
         testEventCode: fd.get('testEventCode'), testMode: fd.get('testMode') === 'on',
         capiToken: fd.get('capiToken'), adsToken: fd.get('adsToken'),
+        domainVerifyCode: fd.get('domainVerifyCode'),
         eventMap: { pageView: fd.get('evPageView'), click: fd.get('evClick'), join: fd.get('evJoin') } } });
       toast('Meta settings saved'); go('pixel');
     } catch (err) { toast(err.message, true); }
@@ -520,8 +528,20 @@ VIEWS.pixel = async () => {
     catch (err) { toast(err.message, true); }
     e.target.disabled = false; e.target.textContent = 'Sync Meta Insights (30d)';
   };
-};
 
+  const explainToast = (e) => toast((e.explain ? e.explain.title + ' — ' + (e.explain.steps[0] || '') : e.message), true);
+  const vp = $('#verifyPixelBtn'); if (vp) vp.onclick = async () => {
+    vp.disabled = true; vp.textContent = 'Checking with Meta…';
+    try { const r = await api('/api/meta/verify-pixel', { method: 'POST', body: {} });
+      toast(r.message + (r.pixel.lastFiredTime ? ' Last event: ' + fmtTime(r.pixel.lastFiredTime) : '')); }
+    catch (e) { explainToast(e); }
+    vp.disabled = false; vp.textContent = '✓ Verify Pixel with Meta'; };
+  const va = $('#verifyAccBtn'); if (va) va.onclick = async () => {
+    va.disabled = true;
+    try { const r = await api('/api/meta/verify-adaccount', { method: 'POST', body: {} }); toast(r.message); }
+    catch (e) { explainToast(e); }
+    va.disabled = false; };
+};
 VIEWS['capi-logs'] = async () => {
   const d = await api('/api/capi-logs');
   $('#content').innerHTML = `<div class="card"><h2>CAPI Event Logs</h2>
@@ -687,7 +707,11 @@ async function boot() {
 }
 function startApp() {
   $('#authView').hidden = true; $('#appView').hidden = false;
-  go('dashboard');
+  const fb = new URLSearchParams(location.search).get('fb');
+  if (fb === 'connected') { toast('Facebook connect aayiduchu machi ✅'); go('facebook'); }
+  else if (fb === 'error') { toast(new URLSearchParams(location.search).get('msg') || 'Facebook connect fail machi', true); go('facebook'); }
+  else go('dashboard');
+  if (fb) history.replaceState(null, '', location.pathname);
   if (state.serverless) return; /* SSE live stream needs a long-running server; refresh updates the feed */
   if (state.sse) state.sse.close();
   state.sse = new EventSource('/api/stream');
@@ -709,3 +733,168 @@ function startApp() {
   });
 }
 boot().catch((e) => { document.body.innerHTML = '<div class="loading">⚠️ ' + esc(e.message) + '</div>'; });
+
+
+/* ---------- v2.0 views: diagnostics, facebook connect, media, audiences ---------- */
+const checkIcon = (st) => st === 'ok' ? '✅' : st === 'warn' ? '⚠️' : '❌';
+VIEWS.diagnostics = async () => {
+  const d = await api('/api/diagnostics');
+  const bad = d.checks.filter((c) => c.status !== 'ok');
+  $('#content').innerHTML = `
+  <div class="card diag-hero">
+    <div class="score-ring" style="--p:${d.score}"><b>${d.score}</b><small>HEALTH</small></div>
+    <div>
+      <h2>🧠 Smart Diagnostics</h2>
+      <p class="muted">${bad.length
+        ? `Machi, ${bad.length} vishayam attention thevai. Keezha ovvondrum enna problem, eppadi fix pannanum-nu Tanglish-la sollirukken.`
+        : 'Ellame super-a work aagudhu machi! 🎉 Oru problem-um illa.'}</p>
+      <p class="muted">Last checked: ${fmtTime(d.generatedAt)}</p>
+      <div class="actions"><button class="btn primary" onclick="go('diagnostics')">↻ Marubadiyum Check Pannu</button></div>
+    </div>
+  </div>
+  <div class="grid grid-2">
+  ${d.checks.map((c) => `<div class="card diag-card ${c.status}">
+    <h3>${checkIcon(c.status)} ${esc(c.title)}</h3>
+    <p>${esc(c.detail)}</p>
+    ${c.steps && c.steps.length ? `<ol class="fix-steps">${c.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>` : ''}
+  </div>`).join('')}
+  </div>`;
+};
+
+VIEWS.facebook = async () => {
+  const { meta } = await api('/api/meta-settings');
+  $('#content').innerHTML = `
+  <div class="card">
+    <h2>Facebook Account Connect</h2>
+    <p class="muted">Facebook connect pannita, un Ad Accounts + Pixels ellaam inga list aagum machi.
+    One-click-la select panni website-oda connect pannikalam. Token secure-a encrypted-a dhaan save aagum.</p>
+    <p>Status: ${meta.fbConnected
+      ? `<span class="pill">Connected ✓ ${esc(meta.fbUserName || '')}</span> <span class="muted">${fmtTime(meta.fbConnectedAt)}</span>`
+      : '<span class="pill grey">Not connected</span>'}</p>
+    <form class="form" id="fbAppForm"><div class="form-grid">
+      <label>Meta App ID<input name="appId" value="${esc(meta.appId || '')}" placeholder="developers.facebook.com → My Apps"></label>
+      <label>Meta App Secret<input name="appSecret" type="password" autocomplete="off"
+        placeholder="${meta.hasAppSecret ? 'saved ✓ — paste to replace' : 'App Settings → Basic-la irukkum'}"></label>
+    </div>
+    <div class="actions">
+      <button class="btn" type="submit">Save App Details</button>
+      <button class="btn primary" type="button" id="fbConnectBtn">f&nbsp; Connect Facebook</button>
+      ${meta.fbConnected ? '<button class="btn danger-soft" type="button" id="fbDiscBtn">Disconnect</button>' : ''}
+    </div></form>
+    <div class="wizard">
+      ${[['Meta App create pannu', 'developers.facebook.com → My Apps → Create App → Business type select pannu'],
+         ['App ID + Secret copy pannu', 'App Settings → Basic-la rendu irukkum, mela paste panni Save pannu'],
+         ['Redirect URI add pannu', 'App → Facebook Login → Settings → Valid OAuth Redirect URIs-la indha URL podu: ' + location.origin + '/api/facebook/callback'],
+         ['Connect Facebook click pannu', 'Login panni permission kodu, apram Ad Account + Pixel inga varum']]
+        .map(([t, d], i) => `<div class="wizard-step"><span class="n">${i + 1}</span><div><b>${t}</b><span>${esc(d)}</span></div></div>`).join('')}
+    </div>
+    <div id="fbAssets"></div>
+  </div>`;
+  $('#fbAppForm').onsubmit = async (e) => {
+    e.preventDefault(); const fd = new FormData(e.target);
+    const cur = (await api('/api/meta-settings')).meta;
+    await api('/api/meta-settings', { method: 'PUT', body: { ...cur, appId: fd.get('appId'),
+      appSecret: fd.get('appSecret'), eventMap: cur.eventMap } });
+    toast('App details save aayiduchu machi'); go('facebook');
+  };
+  $('#fbConnectBtn').onclick = async () => {
+    try { const r = await api('/api/facebook/connect-url'); location.href = r.url; }
+    catch (e) { toast(e.message, true); }
+  };
+  const disc = $('#fbDiscBtn');
+  if (disc) disc.onclick = async () => { await api('/api/facebook/disconnect', { method: 'POST', body: {} }); toast('Disconnect panniten machi'); go('facebook'); };
+  if (meta.fbConnected) {
+    try {
+      const a = await api('/api/facebook/assets');
+      $('#fbAssets').innerHTML = `
+        <div class="section-head"><h2>Ad Accounts</h2></div>
+        ${a.adAccounts.length ? `<div class="table-wrap"><table><tr><th>Name</th><th>ID</th><th>Currency</th><th></th></tr>
+          ${a.adAccounts.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.id)}</td><td>${esc(x.currency || '')}</td>
+          <td><button class="btn small" data-use-acc="${esc(String(x.id).replace(/^act_/, ''))}">Use this account</button></td></tr>`).join('')}</table></div>`
+          : empty('📭', 'Ad account edhuvum kedaikala machi.')}
+        <div class="section-head"><h2>Pixels</h2></div>
+        ${a.pixels.length ? `<div class="table-wrap"><table><tr><th>Pixel</th><th>ID</th><th>Ad Account</th><th>Last Event</th><th></th></tr>
+          ${a.pixels.map((x) => `<tr><td><b>${esc(x.name || '')}</b></td><td>${esc(x.id)}</td><td>${esc(x.adAccountName || '')}</td>
+          <td>${x.last_fired_time ? fmtTime(x.last_fired_time) : '—'}</td>
+          <td><button class="btn small" data-use-px="${esc(x.id)}">Use this Pixel</button></td></tr>`).join('')}</table></div>`
+          : empty('📭', 'Pixel edhuvum kedaikala machi. Events Manager-la create pannu.')}`;
+      const saveField = async (patch, msg) => {
+        const cur = (await api('/api/meta-settings')).meta;
+        await api('/api/meta-settings', { method: 'PUT', body: { ...cur, ...patch, eventMap: cur.eventMap } });
+        toast(msg);
+      };
+      document.querySelectorAll('[data-use-acc]').forEach((b) => b.onclick = () =>
+        saveField({ adAccountId: b.dataset.useAcc }, 'Ad account connect aayiduchu machi ✅'));
+      document.querySelectorAll('[data-use-px]').forEach((b) => b.onclick = () =>
+        saveField({ pixelId: b.dataset.usePx }, 'Pixel connect aayiduchu machi ✅ Ippo CAPI token add pannu.'));
+    } catch (e) {
+      $('#fbAssets').innerHTML = `<div class="card diag-card error"><h3>❌ ${esc(e.explain ? e.explain.title : 'Error')}</h3>
+        <p>${esc(e.message)}</p>
+        ${e.explain ? `<ol class="fix-steps">${e.explain.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>` : ''}</div>`;
+    }
+  }
+};
+
+VIEWS.media = async () => {
+  const { media } = await api('/api/media');
+  $('#content').innerHTML = `
+  <div class="card">
+    <h2>🎬 Media Library</h2>
+    <p class="muted">Ad video / image inga upload panni vechuko machi. Ovvoru file-kum oru link varum —
+    landing page logo, hero image, illa ad creative reference-ku use pannikalam. Max 2.5 MB per file.</p>
+    <div class="actions">
+      <label class="btn primary" style="cursor:pointer">⬆ Upload Image / Video
+        <input type="file" id="mediaFile" accept="image/*,video/*" hidden></label>
+    </div>
+    <div id="mediaMsg"></div>
+  </div>
+  ${media.length ? `<div class="media-grid">${media.map((m) => `
+    <div class="card media-card">
+      ${m.mime.startsWith('video/')
+        ? `<video src="/media/${m.id}" controls preload="metadata"></video>`
+        : `<img src="/media/${m.id}" alt="${esc(m.name)}" loading="lazy">`}
+      <b title="${esc(m.name)}">${esc(m.name)}</b>
+      <span class="muted">${Math.round(m.size / 1024)} KB · ${fmtTime(m.ts)}</span>
+      <code class="url">${esc(location.origin + '/media/' + m.id)}</code>
+      <div class="actions">
+        <button class="btn small" data-copy="${esc(location.origin + '/media/' + m.id)}">Copy Link</button>
+        <button class="btn small danger-soft" data-del-media="${m.id}">Delete</button>
+      </div>
+    </div>`).join('')}</div>`
+    : `<div class="card">${empty('🎬', 'Innum media edhuvum illa machi. First video/image upload pannu.')}</div>`}`;
+  $('#mediaFile').onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    if (f.size > 2.5 * 1024 * 1024) return toast('File romba perusu machi (max 2.5 MB). Compress pannu.', true);
+    const rd = new FileReader();
+    rd.onload = async () => {
+      try { await api('/api/media', { method: 'POST', body: { name: f.name, dataUrl: rd.result } });
+        toast('Upload aayiduchu machi ✅'); go('media'); }
+      catch (err) { toast(err.message, true); }
+    };
+    rd.readAsDataURL(f);
+  };
+  document.querySelectorAll('[data-copy]').forEach((b) => b.onclick = () => {
+    navigator.clipboard.writeText(b.dataset.copy).then(() => toast('Link copy aayiduchu machi')); });
+  document.querySelectorAll('[data-del-media]').forEach((b) => b.onclick = () =>
+    confirmAction('Delete media?', 'Indha file permanent-a delete aayidum machi.', 'Delete', async () => {
+      await api('/api/media/' + b.dataset.delMedia, { method: 'DELETE' }); go('media'); }));
+};
+
+VIEWS.audiences = async () => {
+  const a = await api('/api/audiences');
+  $('#content').innerHTML = `<div class="card">
+    <h2>👥 Audiences</h2>
+    <p class="muted">Un ad account-la irukkura custom audiences machi. Retargeting-ku use pannalam —
+    example: landing page vandhu join pannadhavanga.</p>
+    ${a.ok
+      ? (a.audiences.length
+        ? `<div class="table-wrap"><table><tr><th>Name</th><th>Type</th><th>Approx Size</th><th>Status</th></tr>
+           ${a.audiences.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td>${esc(x.subtype || '')}</td>
+             <td>${x.approximate_count_lower_bound ?? '—'} – ${x.approximate_count_upper_bound ?? '—'}</td>
+             <td>${esc((x.delivery_status && x.delivery_status.description) || '—')}</td></tr>`).join('')}</table></div>`
+        : empty('👥', 'Audience edhuvum innum create pannala machi. Ads Manager → Audiences-la create pannalam.'))
+      : `<div class="diag-card warn" style="border:1px solid var(--line);border-radius:13px;padding:16px">
+           <h3>⚠️ ${esc(a.explain ? a.explain.title : a.error || '')}</h3>
+           <ol class="fix-steps">${(a.explain ? a.explain.steps : []).map((x) => `<li>${esc(x)}</li>`).join('')}</ol></div>`}
+  </div>`;
+};
