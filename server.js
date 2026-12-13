@@ -74,11 +74,12 @@ const nowISO = () => new Date().toISOString();
 const EMPTY_DB = () => ({
   users: [], sessions: [], bots: [], channels: [], pages: [],
   meta: { pixelId: '', capiTokenEnc: '', adsTokenEnc: '', adAccountId: '', businessId: '', testEventCode: '', testMode: false,
+          appId: '', appSecretEnc: '', fbUserTokenEnc: '', fbUserName: '', fbConnectedAt: null, domainVerifyCode: '',
           eventMap: { pageView: 'PageView', click: 'Lead', join: 'CompleteRegistration' },
           capiStatus: 'not_configured', capiCheckedAt: null, capiMessage: '', insightsSyncedAt: null },
   settings: { currency: 'INR', revenuePerJoin: 0, brandName: 'Meta · Telegram Attribution Engine' },
   visitors: [], clicks: [], joins: [], leaves: [], capiEvents: [],
-  urlHistory: [], insights: [], logs: []
+  urlHistory: [], insights: [], logs: [], media: []
 });
 let db;
 try { db = Object.assign(EMPTY_DB(), JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
@@ -139,7 +140,10 @@ async function ensureDbLoaded(force = false) {
   if (!useRemote || (dbLoaded && !force)) return;
   try {
     const data = await loadRemoteDb();
-    if (data) db = Object.assign(EMPTY_DB(), data);
+    if (data) { db = Object.assign(EMPTY_DB(), data);
+      db.meta = Object.assign(EMPTY_DB().meta, data.meta || {});
+      db.settings = Object.assign(EMPTY_DB().settings, data.settings || {});
+      if (!Array.isArray(db.media)) db.media = []; }
     dbLoaded = true;
   } catch (e) { console.error(`[${storageName} load]`, e.message); }
 }
@@ -391,6 +395,9 @@ const publicChannel = (c) => ({ id: c.id, name: c.name, chatId: c.chatId, userna
 const publicMeta = () => ({ pixelId: db.meta.pixelId, adAccountId: db.meta.adAccountId, businessId: db.meta.businessId,
   testEventCode: db.meta.testEventCode, testMode: db.meta.testMode, eventMap: db.meta.eventMap,
   hasCapiToken: !!db.meta.capiTokenEnc, hasAdsToken: !!db.meta.adsTokenEnc,
+  appId: db.meta.appId || '', hasAppSecret: !!db.meta.appSecretEnc,
+  fbConnected: !!db.meta.fbUserTokenEnc, fbUserName: db.meta.fbUserName || '',
+  fbConnectedAt: db.meta.fbConnectedAt || null, domainVerifyCode: db.meta.domainVerifyCode || '',
   capiStatus: db.meta.capiStatus, capiCheckedAt: db.meta.capiCheckedAt, capiMessage: db.meta.capiMessage,
   insightsSyncedAt: db.meta.insightsSyncedAt });
 
@@ -491,6 +498,164 @@ async function pollBot(bot) {
   }
 }
 
+
+/* ---------------- Smart diagnostics brain (Tanglish explanations) ----------------
+   Rule-based expert system: every known Meta/Telegram/tracking failure is mapped
+   to a plain-Tanglish explanation + exact fix steps, so the panel never shows
+   only a technical error code. */
+function explainError(raw) {
+  const msg = String(raw || '');
+  const rules = [
+    [/oauth|access token.*(expired|invalid)|session has expired|code.?190|error validating/i,
+      'Access token expire aayiduchu illa invalid machi',
+      ['Events Manager → Pixel → Settings → Conversions API → pudhu token generate pannu',
+       'Panel → Pixel & CAPI Settings-la pudhu token paste panni Save pannu',
+       'Send Test Event click panni Processed varudha-nu check pannu']],
+    [/ads_read|ads_management|permission|not granted|\(#200\)|\(#10\)/i,
+      'Indha token-ku thevaiyaana permission illa machi',
+      ['Business Settings → System Users → attribution-engine select pannu',
+       'Ad account assign panni ads_read permission-oda pudhu token generate pannu',
+       'Panel → Ads Access Token field-la paste panni Save pannu']],
+    [/invalid parameter|\(#100\)|user_data/i,
+      'Meta-ku anupina event data-la edho missing machi',
+      ['Pixel ID correct-a irukka-nu check pannu',
+       'Test Mode ON panni Send Test Event anuppu, Events Manager-la varudha paar',
+       'Varalana CAPI Event Logs-la exact error paathu fix pannu']],
+    [/rate limit|too many|\(#17\)|\(#4\)|\(#613\)/i,
+      'Meta konja neram request limit vechirukku machi',
+      ['10-15 nimisham wait pannu', 'Apram marubadiyum try pannu, adikkadi click pannadha']],
+    [/chat not found|bot.*not.*admin|not enough rights|administrator/i,
+      'Bot channel-la admin illa, illa channel ID thappu machi',
+      ['Telegram channel → Administrators → bot-a admin-a add pannu',
+       '"Invite users via link" permission ON pannu',
+       'Panel → Telegram Channels → Verify Admin click pannu']],
+    [/webhook/i,
+      'Bot webhook set aagala machi, adhaan join detect aagadhu',
+      ['Panel → Telegram Bots → Set Webhook click pannu',
+       'Webhook health "active" nu varudha-nu check pannu']],
+    [/invite link|createChatInviteLink/i,
+      'Unique invite link create panna mudiyala machi',
+      ['Bot channel admin-a irukka-nu check pannu',
+       '"Invite users via link" permission irukkanum']],
+  ];
+  for (const [re, title, steps] of rules)
+    if (re.test(msg)) return { title, steps, raw: msg.slice(0, 300) };
+  return { title: 'Oru error vandhirukku machi, details keezha irukku',
+    steps: ['Error message-a full-a padi', 'Settings correct-a irukka-nu check pannu',
+            'Marubadiyum try pannu, varalana screenshot anuppu'],
+    raw: msg.slice(0, 300) };
+}
+
+async function graphGet(pathWithQuery, token) {
+  const sep = pathWithQuery.includes('?') ? '&' : '?';
+  const res = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${pathWithQuery}${sep}access_token=${encodeURIComponent(token)}`,
+    { signal: AbortSignal.timeout(20000) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    const e = data.error || {};
+    const err = new Error([e.message, e.error_user_title, e.error_user_msg].filter(Boolean).join(' — ') || `Meta API error (${res.status})`);
+    err.metaCode = e.code; throw err;
+  }
+  return data;
+}
+
+/* Full health check: returns Tanglish checks with status ok/warn/error + fix steps. */
+function runDiagnostics() {
+  const checks = [];
+  const add = (id, title, status, detail, steps = []) => checks.push({ id, title, status, detail, steps });
+  const today = (ts) => ts && new Date(ts).toDateString() === new Date().toDateString();
+  // Storage
+  add('storage', 'Database storage', storageName === 'file' && IS_SERVERLESS ? 'warn' : 'ok',
+    storageName === 'mongodb' ? 'MongoDB Atlas-la data safe-a save aagudhu machi.'
+      : storageName === 'redis' ? 'Upstash Redis-la data save aagudhu machi.'
+      : 'Local file-la data irukku machi.',
+    storageName === 'file' && IS_SERVERLESS ? ['MONGODB_URI environment variable set pannu, illana data reset aagalam'] : []);
+  // Bot + webhook
+  if (!db.bots.length) add('bot', 'Telegram Bot', 'error', 'Bot innum connect pannala machi.',
+    ['BotFather-la bot create pannu', 'Panel → Telegram Bots → token add pannu', 'Set Webhook click pannu']);
+  else for (const b of db.bots) {
+    add('bot-' + b.id, `Bot @${b.username || b.name || ''}`,
+      b.webhookActive ? 'ok' : 'error',
+      b.webhookActive ? 'Bot connect aayiduchu, webhook active. Join/leave ellaam detect aagum machi.'
+        : 'Bot irukku aana webhook active illa machi. Join detect aagadhu!',
+      b.webhookActive ? [] : ['Panel → Telegram Bots → Set Webhook click pannu']);
+  }
+  // Channels
+  if (!db.channels.length) add('channel', 'Telegram Channel', 'error', 'Channel innum link pannala machi.',
+    ['Panel → Telegram Channels → channel add pannu', 'Bot-a channel admin aakku', 'Verify Admin click pannu']);
+  else for (const c of db.channels) {
+    const ok = c.status === 'linked';
+    add('ch-' + c.id, `Channel ${c.name || ''}`, ok ? 'ok' : 'error',
+      ok ? `Bot admin, join/leave tracking active machi. Members: ${c.memberCount ?? '—'}.`
+         : `Channel problem: ${c.statusMessage || c.status} machi.`,
+      ok ? [] : explainError(c.statusMessage || 'bot not admin').steps);
+  }
+  // Landing pages
+  const activePages = db.pages.filter((x) => x.active);
+  add('pages', 'Landing Page', activePages.length ? 'ok' : 'error',
+    activePages.length ? `${activePages.length} landing page live-la irukku machi: ${activePages.map((x) => '/p/' + x.slug).join(', ')}`
+      : 'Active landing page illa machi, ad link work aagadhu!',
+    activePages.length ? [] : ['Panel → Landing Pages → page create panni Active pannu']);
+  // Pixel + CAPI
+  if (!db.meta.pixelId) add('pixel', 'Meta Pixel', 'error', 'Pixel ID innum add pannala machi.',
+    ['Events Manager-la Pixel create pannu', 'Panel → Pixel & CAPI Settings-la Pixel ID podu']);
+  else if (!db.meta.capiTokenEnc) add('pixel', 'Meta Pixel + CAPI', 'warn',
+    'Pixel ID irukku aana CAPI token illa machi. Browser event mattum dhaan pogum, sila events miss aagalam.',
+    ['Events Manager → Settings → Conversions API → token generate pannu',
+     'Panel → Pixel & CAPI Settings-la paste panni Save pannu']);
+  else {
+    const lastSent = db.capiEvents.find((e) => e.status === 'sent' && !e.test);
+    const recentFail = db.capiEvents.filter((e) => e.status === 'failed' && today(e.ts));
+    add('pixel', 'Meta Pixel + CAPI', recentFail.length ? 'warn' : 'ok',
+      `Pixel connect aayiduchu machi.${lastSent ? ` Last event Meta accept pannadhu: ${lastSent.eventName} (${new Date(lastSent.ts).toLocaleString('en-IN')}).` : ' Innum oru real event-um pogala.'}` +
+      (recentFail.length ? ` Innaikku ${recentFail.length} event fail aayirukku.` : ''),
+      recentFail.length ? explainError(recentFail[0].response).steps : []);
+  }
+  // Test mode trap
+  if (db.meta.testMode) add('testmode', 'Test Mode ON-la irukku!', 'error',
+    'Test Mode ON-la irundha real user events ellaam test-la dhaan pogum machi, ad optimization-ku use aagadhu!',
+    ['Panel → Pixel & CAPI Settings → Test Mode OFF pannu', 'Save Settings click pannu']);
+  // Event mapping sanity
+  const em = db.meta.eventMap || {};
+  add('mapping', 'Event Mapping', em.join === 'CompleteRegistration' ? 'ok' : 'warn',
+    `PageView → ${em.pageView}, Click → ${em.click}, Verified Join → ${em.join} machi.` +
+    (em.join === 'CompleteRegistration' ? '' : ' Join event CompleteRegistration illa, ad set-layum adhe event select pannanum.'),
+    em.join === 'CompleteRegistration' ? [] : ['Verified join event-a CompleteRegistration-a maathu',
+      'Ads Manager ad set-layum CompleteRegistration select pannu']);
+  // Lead vs join mismatch (wrong ad-set optimisation detector)
+  const leadsToday = db.capiEvents.filter((e) => today(e.ts) && e.eventName === (em.click || 'Lead') && e.status === 'sent' && !e.test).length;
+  const joinsToday = db.joins.filter((j) => today(j.ts) && j.status === 'verified').length;
+  if (leadsToday >= 3 && joinsToday === 0)
+    add('mismatch', 'Clicks varudhu, joins varala!', 'warn',
+      `Innaikku ${leadsToday} peru Join button click pannirukaanga aana orutharum channel join pannala machi. Ad set Lead event-la optimize aana ippadi dhaan aagum.`,
+      ['Ads Manager → ad set duplicate pannu',
+       'Conversion event CompleteRegistration select pannu',
+       'Pazhaya Lead ad set-a pause pannu']);
+  else if (leadsToday || joinsToday)
+    add('mismatch', 'Click → Join funnel', 'ok',
+      `Innaikku ${leadsToday} clicks, ${joinsToday} verified joins machi.`);
+  // Invite link failures
+  const inviteFails = db.clicks.filter((c) => today(c.ts) && c.inviteError && /not fully configured|failed/i.test(c.inviteError) && !c.inviteLink);
+  if (inviteFails.length) add('invite', 'Unique invite link problem', 'error',
+    `Innaikku ${inviteFails.length} click-ku unique invite link create aagala machi. Andha users join pannalum conversion count aagadhu!`,
+    explainError('invite link').steps);
+  // Ads token / spend sync
+  add('ads-token', 'Ad Spend Sync (ads_read token)', db.meta.adsTokenEnc ? 'ok' : 'warn',
+    db.meta.adsTokenEnc ? 'Ads token save aayirukku machi, spend sync panna mudiyum.'
+      : 'Ads token innum illa machi. Tracking work aagum, aana ad spend dashboard-la automatic-a varadhu.',
+    db.meta.adsTokenEnc ? [] : ['Meta account mobile number verify pannu',
+      'Business Settings → System Users → ads_read token generate pannu',
+      'Panel → Ads Access Token-la paste pannu']);
+  // Facebook connect
+  add('fb-connect', 'Facebook Account Connect', db.meta.fbUserTokenEnc ? 'ok' : 'warn',
+    db.meta.fbUserTokenEnc ? `Facebook connect aayirukku machi (${db.meta.fbUserName || 'account'}).`
+      : 'Facebook account innum website-oda connect pannala machi. Connect pannita Pixel/Ad account ellaam one-click-la select pannalam.',
+    db.meta.fbUserTokenEnc ? [] : ['Meta App ID + App Secret panel-la podu',
+      'Connect Facebook button click panni login pannu']);
+  const score = Math.round(100 * checks.filter((c) => c.status === 'ok').length / Math.max(1, checks.length));
+  return { score, checks, generatedAt: nowISO() };
+}
+
 /* ---------------- landing page ---------------- */
 function landingHTML(page) {
   const channel = db.channels.find((c) => c.id === page.channelId);
@@ -500,25 +665,60 @@ function landingHTML(page) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(page.headline || page.name)}</title>
 <meta name="description" content="${esc(page.description || '')}">
+${db.meta.domainVerifyCode ? `<meta name="facebook-domain-verification" content="${esc(db.meta.domainVerifyCode)}">` : ''}
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif;background:linear-gradient(160deg,#f4fbf7,#eef6ff);color:#0f172a;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-.card{background:#fff;max-width:460px;width:100%;border-radius:24px;padding:34px 28px;box-shadow:0 24px 60px rgba(15,23,42,.12);text-align:center}
-.logo{width:84px;height:84px;border-radius:50%;object-fit:cover;margin:0 auto 16px;display:block;background:#e8f5ee}
-.badge{display:inline-block;background:#e7f8ee;color:#0a7a43;font-weight:700;font-size:12px;padding:5px 12px;border-radius:999px;margin-bottom:14px}
-h1{font-size:27px;line-height:1.25;margin:0 0 12px}p{color:#475569;line-height:1.6;margin:0 0 22px;white-space:pre-line}
-.cta{display:block;width:100%;border:0;cursor:pointer;background:${accent};color:#fff;font-size:18px;font-weight:800;padding:17px;border-radius:16px;box-shadow:0 12px 26px rgba(10,132,255,.32);transition:transform .15s}
-.cta:active{transform:scale(.98)}.cta[disabled]{opacity:.6}
-.sub{font-size:13px;color:#94a3b8;margin-top:14px}
-#consent{position:fixed;left:14px;right:14px;bottom:14px;max-width:640px;margin:auto;background:#0f172a;color:#e2e8f0;border-radius:16px;padding:16px;font-size:13px;line-height:1.5;box-shadow:0 18px 40px rgba(0,0,0,.3);display:none;z-index:9}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,Inter,Arial,sans-serif;color:#0f172a;min-height:100vh;
+display:flex;align-items:center;justify-content:center;padding:22px 16px 110px;overflow-x:hidden;
+background:radial-gradient(700px 420px at 90% -5%,#d9efff 0,transparent 60%),
+radial-gradient(650px 420px at -10% 105%,#d8f7e6 0,transparent 60%),
+linear-gradient(165deg,#ffffff,#f4fbf7 55%,#eef6ff)}
+.orb{position:fixed;border-radius:50%;filter:blur(46px);opacity:.55;pointer-events:none;animation:float 9s ease-in-out infinite}
+.orb.a{width:260px;height:260px;background:#bfe3ff;top:-70px;right:-50px}
+.orb.b{width:220px;height:220px;background:#bbf2d2;bottom:-60px;left:-40px;animation-delay:-4s}
+@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-22px)}}
+.card{position:relative;background:rgba(255,255,255,.92);backdrop-filter:blur(16px);max-width:470px;width:100%;
+border:1px solid rgba(226,238,248,.9);border-radius:30px;padding:38px 30px 30px;text-align:center;
+box-shadow:0 34px 80px rgba(15,42,80,.16);animation:rise .6s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
+.logo-wrap{position:relative;width:96px;height:96px;margin:0 auto 18px}
+.logo{width:96px;height:96px;border-radius:50%;object-fit:cover;display:block;background:#e8f5ee;
+border:4px solid #fff;box-shadow:0 16px 36px rgba(10,157,88,.3)}
+.logo-fallback{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;font-size:42px;color:#fff;
+background:linear-gradient(140deg,#0a84ff,#12b76a);border:4px solid #fff;box-shadow:0 16px 36px rgba(10,132,255,.35)}
+.live-dot{position:absolute;right:4px;bottom:6px;width:20px;height:20px;border-radius:50%;background:#22c55e;border:3.5px solid #fff;
+box-shadow:0 0 0 0 rgba(34,197,94,.55);animation:pulse 1.8s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 13px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.badge{display:inline-flex;align-items:center;gap:6px;background:linear-gradient(90deg,#e7f8ee,#e8f3ff);color:#0a7a43;
+font-weight:800;font-size:12px;letter-spacing:.04em;padding:7px 15px;border-radius:999px;margin-bottom:16px}
+h1{font-size:29px;line-height:1.22;margin:0 0 12px;letter-spacing:-.01em}
+p{color:#475569;line-height:1.65;margin:0 0 24px;white-space:pre-line;font-size:15.5px}
+.cta{position:relative;display:block;width:100%;border:0;cursor:pointer;overflow:hidden;color:#fff;
+background:linear-gradient(135deg,${accent},#12b76a);font-size:18.5px;font-weight:850;padding:18px;border-radius:18px;
+box-shadow:0 18px 38px rgba(18,183,106,.38);transition:transform .15s,box-shadow .15s}
+.cta:hover{transform:translateY(-2px);box-shadow:0 24px 46px rgba(18,183,106,.45)}
+.cta:active{transform:scale(.98)}.cta[disabled]{opacity:.65}
+.cta::after{content:'';position:absolute;top:0;left:-70%;width:45%;height:100%;
+background:linear-gradient(100deg,transparent,rgba(255,255,255,.5),transparent);animation:shine 2.6s infinite}
+@keyframes shine{to{left:130%}}
+.trust{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:20px}
+.trust span{font-size:12px;font-weight:700;color:#475569;background:#f4f8fc;border:1px solid #e5edf5;
+padding:6px 12px;border-radius:999px}
+.sub{font-size:13px;color:#94a3b8;margin-top:16px;line-height:1.5}
+#consent{position:fixed;left:14px;right:14px;bottom:14px;max-width:640px;margin:auto;background:rgba(15,23,42,.96);
+color:#e2e8f0;border-radius:18px;padding:16px;font-size:13px;line-height:1.55;box-shadow:0 18px 40px rgba(0,0,0,.3);display:none;z-index:9}
 #consent button{border:0;border-radius:10px;padding:9px 16px;font-weight:700;cursor:pointer;margin-left:8px}
 #accept{background:#22c55e;color:#fff}#decline{background:#334155;color:#e2e8f0}
+@media(max-width:480px){.card{padding:30px 22px 26px;border-radius:26px}h1{font-size:25px}}
 </style></head><body>
+<div class="orb a"></div><div class="orb b"></div>
 <main class="card">
-${page.logoUrl ? `<img class="logo" src="${esc(page.logoUrl)}" alt="">` : ''}
-${page.badge ? `<span class="badge">${esc(page.badge)}</span>` : ''}
+<div class="logo-wrap">${page.logoUrl ? `<img class="logo" src="${esc(page.logoUrl)}" alt="">` : '<div class="logo-fallback">✈</div>'}<span class="live-dot"></span></div>
+${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
 <h1>${esc(page.headline || page.name)}</h1>
 <p>${esc(page.description || '')}</p>
-<button class="cta" id="joinBtn">${esc(page.ctaText || 'Join Telegram Channel')}</button>
+<button class="cta" id="joinBtn">${esc(page.ctaText || 'Join Telegram Channel')} →</button>
+<div class="trust"><span>✓ Free to join</span><span>✓ Instant access</span>${channel && channel.memberCount ? `<span>👥 ${Number(channel.memberCount).toLocaleString('en-IN')} members</span>` : ''}</div>
 <div class="sub">${esc(channel ? channel.name : '')}${page.footerText ? ' · ' + esc(page.footerText) : ''}</div>
 </main>
 <div id="consent">We use cookies and tracking pixels to measure ad performance and count verified channel joins.
@@ -686,6 +886,35 @@ async function handleRequest(req, res) {
       return sendJSON(res, 200, { ok: true });
     }
 
+
+    if (method === 'GET' && p.startsWith('/media/')) {
+      const item = (db.media || []).find((x) => x.id === p.slice(7));
+      if (!item) { res.writeHead(404); return res.end('Not found'); }
+      const buf = Buffer.from(item.data, 'base64');
+      res.writeHead(200, { 'Content-Type': item.mime, 'Content-Length': buf.length,
+        'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+      return res.end(buf);
+    }
+    if (method === 'GET' && p === '/api/facebook/callback') {
+      const code = url.searchParams.get('code'); const state = url.searchParams.get('state');
+      const fail = (msg) => { res.writeHead(302, { Location: '/?fb=error&msg=' + encodeURIComponent(msg) }); res.end(); };
+      if (!code) return fail(url.searchParams.get('error_description') || 'Facebook login cancel aayiduchu machi');
+      if (!db.meta.fbOAuthState || state !== db.meta.fbOAuthState) return fail('Security check fail aayiduchu machi, marubadiyum connect pannu');
+      try {
+        const redirect = (PUBLIC_URL || '') + '/api/facebook/callback';
+        const tokUrl = `https://graph.facebook.com/${GRAPH_VERSION}/oauth/access_token?client_id=${encodeURIComponent(db.meta.appId)}` +
+          `&client_secret=${encodeURIComponent(decrypt(db.meta.appSecretEnc))}&redirect_uri=${encodeURIComponent(redirect)}&code=${encodeURIComponent(code)}`;
+        const tr = await fetch(tokUrl, { signal: AbortSignal.timeout(20000) });
+        const td = await tr.json().catch(() => ({}));
+        if (!td.access_token) throw new Error((td.error && td.error.message) || 'Token kedaikala machi');
+        const me = await graphGet('me?fields=id,name', td.access_token);
+        db.meta.fbUserTokenEnc = encrypt(td.access_token);
+        db.meta.fbUserName = me.name || ''; db.meta.fbConnectedAt = nowISO(); db.meta.fbOAuthState = '';
+        save(); log('info', 'facebook_connected', me.name || me.id);
+        res.writeHead(302, { Location: '/?fb=connected' }); return res.end();
+      } catch (e) { return fail(e.message); }
+    }
+
     /* ---------- auth ---------- */
     if (p === '/api/auth/status') return sendJSON(res, 200, { setupNeeded: db.users.length === 0, user: publicUser(currentUser(req)),
       serverless: IS_SERVERLESS, storage: storageName });
@@ -830,6 +1059,9 @@ async function handleRequest(req, res) {
         if (b.eventMap) db.meta.eventMap = { pageView: b.eventMap.pageView || 'PageView', click: b.eventMap.click || 'Lead', join: b.eventMap.join || 'CompleteRegistration' };
         if (b.capiToken) db.meta.capiTokenEnc = encrypt(String(b.capiToken).trim());
         if (b.adsToken) db.meta.adsTokenEnc = encrypt(String(b.adsToken).trim());
+        if (b.appId !== undefined) db.meta.appId = String(b.appId || '').trim();
+        if (b.appSecret) db.meta.appSecretEnc = encrypt(String(b.appSecret).trim());
+        if (b.domainVerifyCode !== undefined) db.meta.domainVerifyCode = String(b.domainVerifyCode || '').trim();
         if (b.clearCapiToken) db.meta.capiTokenEnc = '';
         if (b.clearAdsToken) db.meta.adsTokenEnc = '';
         save(); log('info', 'meta_settings_updated', `pixel=${db.meta.pixelId || 'none'}`);
@@ -868,6 +1100,110 @@ async function handleRequest(req, res) {
         db.insights = rows; db.meta.insightsSyncedAt = nowISO(); save();
         log('info', 'insights_synced', `${rows.length} ad rows (${preset})`);
         return sendJSON(res, 200, { synced: rows.length, insightsSyncedAt: db.meta.insightsSyncedAt });
+      }
+
+      /* ---- Smart diagnostics + Pixel verification ---- */
+      if (p === '/api/diagnostics' && method === 'GET')
+        return sendJSON(res, 200, runDiagnostics());
+      if (p === '/api/meta/verify-pixel' && method === 'POST') {
+        const token = decrypt(db.meta.capiTokenEnc) || decrypt(db.meta.adsTokenEnc) || decrypt(db.meta.fbUserTokenEnc);
+        if (!db.meta.pixelId) return sendJSON(res, 400, { ok: false,
+          explain: explainError('Pixel ID missing'), error: 'Pixel ID innum add pannala machi.' });
+        if (!token) return sendJSON(res, 400, { ok: false,
+          explain: explainError('access token invalid'), error: 'CAPI token innum add pannala machi.' });
+        try {
+          const px = await graphGet(`${encodeURIComponent(db.meta.pixelId)}?fields=id,name,last_fired_time,creation_time`, token);
+          db.meta.capiStatus = 'connected'; db.meta.capiCheckedAt = nowISO();
+          db.meta.capiMessage = `Pixel "${px.name || db.meta.pixelId}" verified with Meta`;
+          save();
+          return sendJSON(res, 200, { ok: true, pixel: { id: px.id, name: px.name || '',
+            lastFiredTime: px.last_fired_time || null, creationTime: px.creation_time || null },
+            message: `Pixel "${px.name || ''}" active-a irukku machi, Meta confirm panniduchu.` });
+        } catch (e) {
+          return sendJSON(res, 400, { ok: false, error: e.message, explain: explainError(e.message) });
+        }
+      }
+      if (p === '/api/meta/verify-adaccount' && method === 'POST') {
+        const token = decrypt(db.meta.adsTokenEnc) || decrypt(db.meta.fbUserTokenEnc) || decrypt(db.meta.capiTokenEnc);
+        if (!db.meta.adAccountId || !token) return sendJSON(res, 400, { ok: false,
+          error: 'Ad Account ID illa token illa machi.', explain: explainError('ads_read permission') });
+        try {
+          const acc = await graphGet(`act_${encodeURIComponent(db.meta.adAccountId)}?fields=id,name,account_status,currency,timezone_name`, token);
+          return sendJSON(res, 200, { ok: true, account: acc,
+            message: `Ad account "${acc.name}" connect aayirukku machi (${acc.currency}, ${acc.timezone_name}).` });
+        } catch (e) { return sendJSON(res, 400, { ok: false, error: e.message, explain: explainError(e.message) }); }
+      }
+      /* ---- Facebook Login connect (Meta OAuth) ----
+         Needs the user's own Meta App ID + Secret (developers.facebook.com).
+         Redirect URI to whitelist in the app: {PUBLIC_URL}/api/facebook/callback */
+      if (p === '/api/facebook/connect-url' && method === 'GET') {
+        if (!db.meta.appId || !db.meta.appSecretEnc) return sendJSON(res, 400, { ok: false,
+          error: 'Meta App ID + App Secret first panel-la podanum machi.',
+          steps: ['developers.facebook.com → My Apps → Create App (Business type)',
+                  'App Settings → Basic-la App ID + App Secret copy pannu',
+                  'Panel → Facebook Connect section-la paste panni Save pannu',
+                  `App-la Valid OAuth Redirect URI add pannu: ${(PUBLIC_URL || 'https://your-site')}/api/facebook/callback`] });
+        const state = uid('fbstate_');
+        db.meta.fbOAuthState = state; save();
+        const redirect = (PUBLIC_URL || '') + '/api/facebook/callback';
+        const url = `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth?client_id=${encodeURIComponent(db.meta.appId)}` +
+          `&redirect_uri=${encodeURIComponent(redirect)}&state=${encodeURIComponent(state)}` +
+          `&scope=${encodeURIComponent('ads_read,business_management')}`;
+        return sendJSON(res, 200, { ok: true, url, redirectUri: redirect });
+      }
+      if (p === '/api/facebook/assets' && method === 'GET') {
+        const token = decrypt(db.meta.fbUserTokenEnc);
+        if (!token) return sendJSON(res, 400, { ok: false, error: 'Facebook innum connect pannala machi.' });
+        try {
+          const [me, accounts] = await Promise.all([
+            graphGet('me?fields=id,name', token),
+            graphGet('me/adaccounts?fields=id,name,account_status,currency&limit=50', token)]);
+          const pixels = [];
+          for (const a of (accounts.data || []).slice(0, 10)) {
+            try { const px = await graphGet(`${a.id}/adspixels?fields=id,name,last_fired_time&limit=50`, token);
+              for (const x of px.data || []) pixels.push({ ...x, adAccountId: a.id, adAccountName: a.name });
+            } catch { /* account without pixel access — skip honestly */ }
+          }
+          return sendJSON(res, 200, { ok: true, me, adAccounts: accounts.data || [], pixels });
+        } catch (e) { return sendJSON(res, 400, { ok: false, error: e.message, explain: explainError(e.message) }); }
+      }
+      if (p === '/api/facebook/disconnect' && method === 'POST') {
+        db.meta.fbUserTokenEnc = ''; db.meta.fbUserName = ''; db.meta.fbConnectedAt = null; save();
+        return sendJSON(res, 200, { ok: true, message: 'Facebook disconnect panniten machi.' });
+      }
+      /* ---- Audiences (read from Marketing API when ads token exists) ---- */
+      if (p === '/api/audiences' && method === 'GET') {
+        const token = decrypt(db.meta.adsTokenEnc) || decrypt(db.meta.fbUserTokenEnc);
+        if (!db.meta.adAccountId || !token) return sendJSON(res, 200, { ok: false, audiences: [],
+          error: 'Audience list paakka ads_read token thevai machi.',
+          explain: explainError('ads_read permission not granted') });
+        try {
+          const data = await graphGet(`act_${encodeURIComponent(db.meta.adAccountId)}/customaudiences?fields=id,name,subtype,approximate_count_lower_bound,approximate_count_upper_bound,delivery_status&limit=100`, token);
+          return sendJSON(res, 200, { ok: true, audiences: data.data || [] });
+        } catch (e) { return sendJSON(res, 200, { ok: false, audiences: [], error: e.message, explain: explainError(e.message) }); }
+      }
+      /* ---- Media library (images/videos stored in DB, served at /media/:id) ---- */
+      if (p === '/api/media' && method === 'GET')
+        return sendJSON(res, 200, { media: (db.media || []).map(({ data, ...m }) => m) });
+      if (p === '/api/media' && method === 'POST') {
+        const b = await readBody(req, 4 * 1024 * 1024);
+        const m = /^data:([\w/+.-]+);base64,(.+)$/.exec(String(b.dataUrl || ''));
+        if (!m) return sendJSON(res, 400, { error: 'File read panna mudiyala machi. Image illa video select pannu.' });
+        const mime = m[1];
+        if (!/^(image|video)\//.test(mime)) return sendJSON(res, 400, { error: 'Image / video file mattum dhaan upload panna mudiyum machi.' });
+        const bytes = Math.floor(m[2].length * 3 / 4);
+        if (bytes > 2.5 * 1024 * 1024) return sendJSON(res, 400,
+          { error: 'File romba perusu machi (max 2.5 MB). Compress panni marubadiyum upload pannu.' });
+        const item = { id: uid('med_'), name: String(b.name || 'media').slice(0, 120), mime,
+          size: bytes, ts: nowISO(), data: m[2] };
+        db.media = db.media || []; db.media.unshift(item); db.media = db.media.slice(0, 100); save();
+        log('info', 'media_uploaded', `${item.name} (${Math.round(bytes / 1024)} KB)`);
+        const { data, ...pub } = item;
+        return sendJSON(res, 200, { media: pub, url: (PUBLIC_URL || '') + '/media/' + item.id });
+      }
+      if (p.startsWith('/api/media/') && method === 'DELETE') {
+        db.media = (db.media || []).filter((x) => x.id !== p.split('/').pop()); save();
+        return sendJSON(res, 200, { ok: true });
       }
       if (p === '/api/url-builder' && method === 'GET') return sendJSON(res, 200, { history: db.urlHistory.slice(0, 50), pages: db.pages });
       if (p === '/api/url-builder' && method === 'POST') {
