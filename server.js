@@ -77,7 +77,7 @@ const EMPTY_DB = () => ({
           appId: '', appSecretEnc: '', fbUserTokenEnc: '', fbUserName: '', fbConnectedAt: null, domainVerifyCode: '',
           eventMap: { pageView: 'PageView', click: 'Lead', join: 'CompleteRegistration' },
           capiStatus: 'not_configured', capiCheckedAt: null, capiMessage: '', insightsSyncedAt: null },
-  settings: { currency: 'INR', revenuePerJoin: 0, brandName: 'Meta · Telegram Attribution Engine' },
+  settings: { currency: 'INR', revenuePerJoin: 0, brandName: 'Meta · Telegram Attribution Engine', joinMode: 'direct' },
   visitors: [], clicks: [], joins: [], leaves: [], capiEvents: [],
   urlHistory: [], insights: [], logs: [], media: []
 });
@@ -413,7 +413,16 @@ async function processTelegramUpdate(bot, update) {
       (payload.chat.username && db.channels.find((c) => (c.username || '').replace('@', '').toLowerCase() === String(payload.chat.username).toLowerCase()));
     const user = (payload.new_chat_member && payload.new_chat_member.user) || payload.from || {};
     const inviteLink = payload.invite_link && payload.invite_link.invite_link;
-    const click = inviteLink ? db.clicks.find((c) => c.inviteLink === inviteLink) : null;
+    let click = inviteLink ? db.clicks.find((c) => c.inviteLink === inviteLink) : null;
+    /* Join-request flow: after admin approval, Telegram's chat_member update may not
+       repeat the invite link. Fall back to this user's earlier join_request record,
+       which captured the exact click — attribution stays exact either way. */
+    if (!click && kind === 'join' && user.id) {
+      const req = db.joins.find((j) => j.userHash === sha256('tg:' + user.id) && j.chatId === chatId &&
+        j.clickId && ['join_request', 'approved'].includes(j.status) &&
+        Date.now() - new Date(j.ts).getTime() < 7 * 86400 * 1000);
+      if (req) click = db.clicks.find((c) => c.id === req.clickId) || null;
+    }
     const visitor = click ? db.visitors.find((v) => v.id === click.visitorId) : null;
     const userHash = user.id ? sha256('tg:' + user.id) : '';
     if (kind === 'join' || kind === 'join_request') {
@@ -646,6 +655,10 @@ function runDiagnostics() {
     db.meta.adsTokenEnc ? [] : ['Meta account mobile number verify pannu',
       'Business Settings → System Users → ads_read token generate pannu',
       'Panel → Ads Access Token-la paste pannu']);
+  add('join-mode', 'Join Method', 'ok',
+    db.settings.joinMode === 'request'
+      ? 'Join Request mode ON machi. User request anuppuvan, nee approve pannina dhaan join aavan. Conversion approve-ku apram dhaan count aagum.'
+      : 'Direct Join mode machi. Click pannina udane channel join aayiduvanga — paid ads-ku idhu dhaan best conversion.');
   // Facebook connect
   add('fb-connect', 'Facebook Account Connect', db.meta.fbUserTokenEnc ? 'ok' : 'warn',
     db.meta.fbUserTokenEnc ? `Facebook connect aayirukku machi (${db.meta.fbUserName || 'account'}).`
@@ -856,8 +869,10 @@ async function handleRequest(req, res) {
          Telegram returns this invite_link in the chat_member update when the user joins. */
       if (bot && channel && channel.chatId && !botClick) {
         try {
+          const requestMode = db.settings.joinMode === 'request';
           const invite = await tg(bot, 'createChatInviteLink', { chat_id: channel.chatId,
-            name: click.id.slice(0, 32), member_limit: 1,
+            name: click.id.slice(0, 32),
+            ...(requestMode ? { creates_join_request: true } : { member_limit: 1 }),
             expire_date: Math.floor(Date.now() / 1000) + 7 * 86400 });
           click.inviteLink = invite.invite_link; redirectUrl = invite.invite_link;
         } catch (e) { click.inviteError = String(e.message).slice(0, 300); log('error', 'invite_link_failed', click.inviteError); }
@@ -1284,6 +1299,7 @@ async function handleRequest(req, res) {
         if (b.currency) db.settings.currency = String(b.currency).slice(0, 8);
         if (b.revenuePerJoin !== undefined) db.settings.revenuePerJoin = Math.max(0, Number(b.revenuePerJoin) || 0);
         if (b.brandName) db.settings.brandName = String(b.brandName).slice(0, 80);
+        if (b.joinMode) db.settings.joinMode = b.joinMode === 'request' ? 'request' : 'direct';
         save(); return sendJSON(res, 200, { settings: db.settings });
       }
       if (p === '/api/users' && method === 'GET') return sendJSON(res, 200, { users: db.users.map(publicUser) });
