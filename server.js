@@ -371,7 +371,15 @@ function setupStatus() {
   return { steps, completed: steps.filter((s) => s.done).length, percent: Math.round((steps.filter((s) => s.done).length / 4) * 100) };
 }
 const publicBot = (b) => ({ id: b.id, name: b.name, username: b.username || '', status: b.status, statusMessage: b.statusMessage || '',
-  webhookSet: !!b.webhookSet, lastCheckedAt: b.lastCheckedAt || null, createdAt: b.createdAt, hasToken: !!b.tokenEnc });
+  webhookSet: !!b.webhookSet, webhookUrl: b.webhookUrl || '', pendingUpdates: b.pendingUpdates ?? null,
+  webhookError: b.webhookError || '', lastCheckedAt: b.lastCheckedAt || null, createdAt: b.createdAt, hasToken: !!b.tokenEnc });
+/* Users often paste a channel ID without the -100 prefix (e.g. 373485962).
+   Telegram channel/supergroup IDs are -100 + internal ID, so normalise it. */
+function normalizeChatId(raw) {
+  const s = String(raw || '').trim();
+  if (/^\d{5,}$/.test(s)) return '-100' + s;
+  return s;
+}
 const publicChannel = (c) => ({ id: c.id, name: c.name, chatId: c.chatId, username: c.username || '', inviteLink: c.inviteLink || '',
   botId: c.botId, status: c.status, statusMessage: c.statusMessage || '', memberCount: c.memberCount ?? null,
   lastCheckedAt: c.lastCheckedAt || null, createdAt: c.createdAt });
@@ -1015,7 +1023,7 @@ async function handleCrud(req, res, match, method) {
       await verifyBot(item);
     } else if (kind === 'channels') {
       if (!b.chatId) return sendJSON(res, 400, { error: 'Channel Chat ID is required (e.g. -1001234567890)' });
-      item = { id: uid('ch_'), name: String(b.name || 'Telegram Channel').slice(0, 80), chatId: String(b.chatId).trim(),
+      item = { id: uid('ch_'), name: String(b.name || 'Telegram Channel').slice(0, 80), chatId: normalizeChatId(b.chatId),
         username: String(b.username || '').trim(), inviteLink: String(b.inviteLink || '').trim(), botId: b.botId || '',
         status: 'unverified', statusMessage: 'Not verified yet', memberCount: null, createdAt: nowISO() };
       db.channels.push(item); save();
@@ -1038,7 +1046,8 @@ async function handleCrud(req, res, match, method) {
   if (!item) return sendJSON(res, 404, { error: 'Not found' });
   if (method === 'PUT') {
     if (kind === 'bots') { if (b.name) item.name = String(b.name).slice(0, 80); if (b.token) { item.tokenEnc = encrypt(String(b.token).trim()); await verifyBot(item); } }
-    if (kind === 'channels') { for (const k of ['name', 'chatId', 'username', 'inviteLink', 'botId']) if (b[k] !== undefined) item[k] = String(b[k]).trim(); }
+    if (kind === 'channels') { for (const k of ['name', 'chatId', 'username', 'inviteLink', 'botId']) if (b[k] !== undefined) item[k] = String(b[k]).trim();
+      item.chatId = normalizeChatId(item.chatId); }
     if (kind === 'pages') {
       for (const k of ['name', 'channelId', 'botId', 'headline', 'description', 'ctaText', 'badge', 'logoUrl', 'accent', 'footerText', 'fallbackUrl'])
         if (b[k] !== undefined) item[k] = String(b[k]);
@@ -1086,6 +1095,14 @@ async function verifyBot(bot) {
     const me = await tg(bot, 'getMe');
     bot.username = '@' + me.username; bot.status = 'connected';
     bot.statusMessage = `Connected as @${me.username}`; bot.lastCheckedAt = nowISO();
+    try {
+      const wh = await tg(bot, 'getWebhookInfo');
+      bot.webhookSet = !!wh.url; bot.webhookUrl = wh.url || '';
+      bot.pendingUpdates = wh.pending_update_count ?? 0;
+      bot.webhookError = wh.last_error_message || '';
+      if (!wh.url) bot.statusMessage += ' · Webhook not set yet — click Set Webhook to detect joins';
+      else if (wh.last_error_message) bot.statusMessage += ` · Webhook error: ${wh.last_error_message}`;
+    } catch { /* webhook info is best-effort */ }
   } catch (e) {
     bot.status = 'error'; bot.statusMessage = String(e.message).slice(0, 300); bot.lastCheckedAt = nowISO();
   }
@@ -1095,8 +1112,18 @@ async function verifyChannel(channel) {
   const bot = db.bots.find((x) => x.id === channel.botId) || db.bots[0];
   if (!bot) { channel.status = 'error'; channel.statusMessage = 'Connect a bot first, then verify the channel'; save(); return channel; }
   channel.botId = bot.id;
+  channel.chatId = normalizeChatId(channel.chatId);
   try {
-    const chat = await tg(bot, 'getChat', { chat_id: channel.chatId });
+    let chat;
+    try { chat = await tg(bot, 'getChat', { chat_id: channel.chatId }); }
+    catch (firstErr) {
+      /* Try the public @username form before giving up */
+      const uname = (channel.username || '').trim();
+      if (uname && uname !== channel.chatId) {
+        chat = await tg(bot, 'getChat', { chat_id: uname.startsWith('@') ? uname : '@' + uname });
+        channel.chatId = String(chat.id);
+      } else throw firstErr;
+    }
     if (chat.username) channel.username = '@' + chat.username;
     if (chat.title && (!channel.name || channel.name === 'Telegram Channel')) channel.name = chat.title;
     const me = await tg(bot, 'getMe');
@@ -1108,7 +1135,10 @@ async function verifyChannel(channel) {
       channel.status = 'error'; channel.statusMessage = `Bot is "${member.status}" in this channel. Make the bot an Administrator to track joins.`;
     }
   } catch (e) {
-    channel.status = 'error'; channel.statusMessage = String(e.message).slice(0, 300);
+    channel.status = 'error';
+    channel.statusMessage = /chat not found/i.test(e.message)
+      ? `Chat not found for ID ${channel.chatId}. Check: (1) ID starts with -100, (2) bot is added as Administrator in the channel, (3) channel username is correct.`
+      : String(e.message).slice(0, 300);
   }
   channel.lastCheckedAt = nowISO(); save(); return channel;
 }
