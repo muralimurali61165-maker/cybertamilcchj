@@ -83,15 +83,33 @@ const EMPTY_DB = () => ({
 let db;
 try { db = Object.assign(EMPTY_DB(), JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
 catch { db = EMPTY_DB(); }
-/* Persistent storage:
-   - Normal server / VPS / Vortexa: atomic JSON file in DATA_DIR.
-   - Vercel (serverless): Upstash Redis via REST (Vercel Marketplace → Upstash Redis
-     injects UPSTASH_REDIS_REST_URL/TOKEN or KV_REST_API_URL/TOKEN). Without it,
-     serverless data lives in /tmp and resets on cold starts. */
+/* Persistent storage (first configured wins):
+   1. MongoDB Atlas — set MONGODB_URI (official driver, installed via package.json).
+      State is kept in one document: db MONGODB_DB (default attribution_engine),
+      collection app_state, _id "main". Works on Vercel, Vortexa and VPS alike.
+   2. Upstash Redis via REST (Vercel Marketplace injects UPSTASH_REDIS_REST_* / KV_REST_API_*).
+   3. Atomic JSON file in DATA_DIR (normal server / VPS / Vortexa).
+   Without 1 or 2 on serverless, data lives in /tmp and resets on cold starts. */
+const MONGODB_URI = process.env.MONGODB_URI || '';
+const MONGODB_DB = process.env.MONGODB_DB || 'attribution_engine';
+const useMongo = !!MONGODB_URI;
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
 const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
 const REDIS_KEY = process.env.REDIS_DB_KEY || 'mt-attribution-db';
-const useRedis = !!(REDIS_URL && REDIS_TOKEN);
+const useRedis = !useMongo && !!(REDIS_URL && REDIS_TOKEN);
+const useRemote = useMongo || useRedis;
+const storageName = useMongo ? 'mongodb' : useRedis ? 'redis' : 'file';
+let mongoColl = null;
+async function mongoCollection() {
+  if (mongoColl) return mongoColl;
+  let MongoClient;
+  try { ({ MongoClient } = require('mongodb')); }
+  catch { throw new Error('mongodb driver not installed — run: npm install'); }
+  const client = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
+  await client.connect();
+  mongoColl = client.db(MONGODB_DB).collection('app_state');
+  return mongoColl;
+}
 async function redisCmd(cmd) {
   const res = await fetch(REDIS_URL, { method: 'POST',
     headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
@@ -100,23 +118,39 @@ async function redisCmd(cmd) {
   if (!res.ok || data.error) throw new Error(data.error || `Redis error (${res.status})`);
   return data.result;
 }
-let dbLoaded = !useRedis;
+async function loadRemoteDb() {
+  if (useMongo) {
+    const doc = await (await mongoCollection()).findOne({ _id: 'main' });
+    return doc && doc.data ? doc.data : null;
+  }
+  const raw = await redisCmd(['GET', REDIS_KEY]);
+  return raw ? JSON.parse(raw) : null;
+}
+async function persistRemoteDb(snapshot) {
+  if (useMongo) {
+    await (await mongoCollection()).replaceOne({ _id: 'main' },
+      { _id: 'main', data: JSON.parse(snapshot), updatedAt: new Date() }, { upsert: true });
+    return;
+  }
+  await redisCmd(['SET', REDIS_KEY, snapshot]);
+}
+let dbLoaded = !useRemote;
 async function ensureDbLoaded(force = false) {
-  if (!useRedis || (dbLoaded && !force)) return;
+  if (!useRemote || (dbLoaded && !force)) return;
   try {
-    const raw = await redisCmd(['GET', REDIS_KEY]);
-    if (raw) db = Object.assign(EMPTY_DB(), JSON.parse(raw));
+    const data = await loadRemoteDb();
+    if (data) db = Object.assign(EMPTY_DB(), data);
     dbLoaded = true;
-  } catch (e) { console.error('[redis load]', e.message); }
+  } catch (e) { console.error(`[${storageName} load]`, e.message); }
 }
 let saveTimer = null;
 let pendingSave = null;
 function save() {
-  if (useRedis) {
+  if (useRemote) {
     const snapshot = JSON.stringify(db);
     pendingSave = (pendingSave || Promise.resolve())
-      .then(() => redisCmd(['SET', REDIS_KEY, snapshot]))
-      .catch((e) => console.error('[redis save]', e.message));
+      .then(() => persistRemoteDb(snapshot))
+      .catch((e) => console.error(`[${storageName} save]`, e.message));
     return pendingSave;
   }
   clearTimeout(saveTimer);
@@ -364,7 +398,7 @@ async function processTelegramUpdate(bot, update) {
         Date.now() - new Date(j.ts).getTime() < 10 * 60 * 1000 && j.status === (kind === 'join' ? 'verified' : 'join_request'));
       if (dup) return;
       const join = { id: uid('join_'), ts: nowISO(), chatId, channelId: channel ? channel.id : null, botId: bot.id,
-        userHash, username: user.username || '', status: kind === 'join' ? 'verified' : 'join_request',
+        userHash, telegramUserId: user.id || null, username: user.username || '', status: kind === 'join' ? 'verified' : 'join_request',
         clickId: click ? click.id : null, visitorId: visitor ? visitor.id : null,
         pageId: click ? click.pageId : null, inviteLink: inviteLink || '',
         attribution: click ? 'exact_invite_link' : 'unattributed' };
@@ -517,10 +551,10 @@ async function handleRequest(req, res) {
   const method = req.method;
   try {
     /* Serverless instances don't share memory: reload fresh state from Redis per request */
-    if (useRedis && p !== '/api/stream') await ensureDbLoaded(true);
+    if (useRemote && p !== '/api/stream') await ensureDbLoaded(true);
     else await ensureDbLoaded();
     /* health + public landing */
-    if (p === '/health') return sendJSON(res, 200, { ok: true, ts: nowISO() });
+    if (p === '/health') return sendJSON(res, 200, { ok: true, ts: nowISO(), storage: storageName, serverless: IS_SERVERLESS });
     if (method === 'GET' && p.startsWith('/p/')) {
       const page = db.pages.find((x) => x.slug === decodeURIComponent(p.slice(3)));
       if (!page || !page.active) { res.writeHead(404, { 'Content-Type': 'text/html' }); return res.end('<h1>Page not found or inactive</h1>'); }
@@ -603,7 +637,7 @@ async function handleRequest(req, res) {
 
     /* ---------- auth ---------- */
     if (p === '/api/auth/status') return sendJSON(res, 200, { setupNeeded: db.users.length === 0, user: publicUser(currentUser(req)),
-      serverless: IS_SERVERLESS, storage: useRedis ? 'redis' : 'file' });
+      serverless: IS_SERVERLESS, storage: storageName });
     if (method === 'POST' && p === '/api/auth/setup') {
       if (db.users.length) return sendJSON(res, 400, { error: 'Admin already created. Please log in.' });
       const b = await readBody(req);
@@ -645,7 +679,7 @@ async function handleRequest(req, res) {
       const r = dateRange(q);
 
       if (p === '/api/bootstrap') return sendJSON(res, 200, { user: publicUser(user), setup: setupStatus(),
-        meta: publicMeta(), settings: db.settings, publicUrl: PUBLIC_URL,
+        meta: publicMeta(), settings: db.settings, publicUrl: PUBLIC_URL, storage: storageName, serverless: IS_SERVERLESS,
         counts: { bots: db.bots.length, channels: db.channels.length, pages: db.pages.length } });
       if (p === '/api/dashboard') return sendJSON(res, 200, { metrics: metrics(r), setup: setupStatus(),
         series: dailySeries(14), live: liveFeed(20) });
@@ -809,8 +843,27 @@ async function handleRequest(req, res) {
         const type = q.get('type') || 'summary'; const format = q.get('format') || 'json';
         const m = metrics(r);
         let rows;
-        if (type === 'daily') rows = [['Date', 'Visitors', 'Telegram Clicks', 'Verified Joins', 'Leaves'],
-          ...dailySeries(30).map((d) => [d.date, d.visitors, d.clicks, d.joins, d.leaves])];
+        if (type === 'daily' || type === 'weekly' || type === 'monthly') {
+          const days = dailySeries(type === 'daily' ? 30 : type === 'weekly' ? 84 : 365);
+          if (type === 'daily') rows = [['Date', 'Visitors', 'Telegram Clicks', 'Verified Joins', 'Leaves'],
+            ...days.map((d) => [d.date, d.visitors, d.clicks, d.joins, d.leaves])];
+          else {
+            const buckets = new Map();
+            for (const d of days) {
+              const date = new Date(d.date + 'T00:00:00');
+              let key;
+              if (type === 'monthly') key = d.date.slice(0, 7);
+              else { const monday = new Date(date); monday.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+                key = 'Week of ' + monday.toISOString().slice(0, 10); }
+              const b = buckets.get(key) || { visitors: 0, clicks: 0, joins: 0, leaves: 0 };
+              b.visitors += d.visitors; b.clicks += d.clicks; b.joins += d.joins; b.leaves += d.leaves;
+              buckets.set(key, b);
+            }
+            rows = [[type === 'weekly' ? 'Week' : 'Month', 'Visitors', 'Telegram Clicks', 'Verified Joins', 'Leaves', 'Join CVR %'],
+              ...[...buckets.entries()].map(([k, b]) => [k, b.visitors, b.clicks, b.joins, b.leaves,
+                b.clicks ? round2((b.joins / b.clicks) * 100) : 0])];
+          }
+        }
         else if (type === 'joins') rows = [['Time', 'Channel', 'Username', 'Status', 'Attribution'],
           ...db.joins.filter((j) => inRange(j.ts, r)).map((j) => [j.ts, (db.channels.find((c) => c.id === j.channelId) || {}).name || j.chatId, j.username, j.status, j.attribution])];
         else if (type === 'capi') rows = [['Time', 'Event', 'Event ID', 'Status', 'Response'],
@@ -854,6 +907,38 @@ async function handleRequest(req, res) {
         if (id === user.id) return sendJSON(res, 400, { error: 'You cannot delete your own account' });
         db.users = db.users.filter((u) => u.id !== id); save();
         return sendJSON(res, 200, { ok: true });
+      }
+      if (p === '/api/join-requests' && method === 'GET') {
+        return sendJSON(res, 200, { requests: db.joins.filter((j) => j.status === 'join_request').slice(0, 100)
+          .map((j) => ({ id: j.id, ts: j.ts, username: j.username, chatId: j.chatId,
+            channel: (db.channels.find((c) => c.id === j.channelId) || {}).name || j.chatId,
+            attribution: j.attribution, canAct: !!j.telegramUserId })) });
+      }
+      const jrAction = p.match(/^\/api\/join-requests\/([^/]+)\/(approve|decline)$/);
+      if (jrAction && method === 'POST') {
+        const join = db.joins.find((j) => j.id === jrAction[1] && j.status === 'join_request');
+        if (!join) return sendJSON(res, 404, { error: 'Join request not found' });
+        if (!join.telegramUserId) return sendJSON(res, 400, { error: 'Telegram user ID not recorded for this request (older record)' });
+        const bot = db.bots.find((x) => x.id === join.botId) || db.bots[0];
+        if (!bot) return sendJSON(res, 400, { error: 'No bot connected' });
+        try {
+          await tg(bot, jrAction[2] === 'approve' ? 'approveChatJoinRequest' : 'declineChatJoinRequest',
+            { chat_id: join.chatId, user_id: join.telegramUserId });
+        } catch (e) { return sendJSON(res, 400, { error: e.message }); }
+        join.status = jrAction[2] === 'approve' ? 'approved' : 'declined';
+        save(); log('info', 'join_request_' + join.status, `chat=${join.chatId} user=@${join.username || ''}`);
+        return sendJSON(res, 200, { ok: true, status: join.status,
+          message: jrAction[2] === 'approve' ? 'Approved — the verified join will be recorded when Telegram confirms membership' : 'Declined' });
+      }
+      if (p === '/api/auth/change-password' && method === 'POST') {
+        const b = await readBody(req);
+        if (!verifyPassword(b.currentPassword || '', user.passwordHash))
+          return sendJSON(res, 400, { error: 'Current password is incorrect' });
+        if (!b.newPassword || String(b.newPassword).length < 8)
+          return sendJSON(res, 400, { error: 'New password must be 8+ characters' });
+        user.passwordHash = hashPassword(b.newPassword); save();
+        log('info', 'password_changed', user.email);
+        return sendJSON(res, 200, { ok: true, message: 'Password changed' });
       }
       if (p === '/api/logs') return sendJSON(res, 200, { logs: db.logs.slice(0, 200) });
       if (p === '/api/backup') {
@@ -1032,8 +1117,8 @@ async function verifyChannel(channel) {
    - `node server.js` (VPS / Vortexa / local): long-running HTTP server.
    - Vercel: api/index.js exports `handler` as a serverless function. */
 async function handler(req, res) {
-  if (useRedis && !req.url.startsWith('/api/stream')) {
-    /* Hold the response until Redis writes land, so the next request
+  if (useRemote && !req.url.startsWith('/api/stream')) {
+    /* Hold the response until remote DB writes land, so the next request
        (possibly on another serverless instance) sees this state. */
     const origEnd = res.end.bind(res);
     let ended = false;
@@ -1051,7 +1136,7 @@ if (require.main === module) {
   http.createServer(handler).listen(PORT, HOST, async () => {
     await ensureDbLoaded();
     console.log(`Meta + Telegram Attribution Engine running on http://${HOST}:${PORT}`);
-    console.log(useRedis ? 'Storage: Upstash Redis' : `Storage: JSON file (${DB_FILE})`);
+    console.log(`Storage: ${storageName}${storageName === 'file' ? ' (' + DB_FILE + ')' : ''}`);
     console.log(PUBLIC_URL ? `Public URL: ${PUBLIC_URL}` : 'PUBLIC_URL not set (needed for Telegram webhook + absolute landing URLs)');
     if (process.env.TELEGRAM_POLLING === 'true' && !IS_SERVERLESS) db.bots.forEach((b) => pollBot(b));
   });
