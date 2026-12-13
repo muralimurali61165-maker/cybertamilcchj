@@ -106,3 +106,54 @@ code.url{background:#f1f7fe;border:1px solid var(--line);border-radius:9px;paddi
  .steps,.grid-4,.grid-3,.grid-2,.form-grid{grid-template-columns:1fr}
  .custom-range{display:none}.metric .value{font-size:26px}
 }
+
+/* ===== v1.1 alignment & spacing fixes ===== */
+.content > *{animation:fadeUp .25s ease both}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.grid{align-items:start}
+.grid > .card{margin-bottom:0}
+.metric{min-height:118px}
+.metric .value{padding-right:46px;word-break:break-word}
+.metric .sub{line-height:1.5}
+.section-head{flex-wrap:wrap;row-gap:4px}
+.section-head span{margin-left:auto;text-align:right}
+.step{display:flex;flex-direction:column}
+.step p{min-height:0;flex:1}
+.step .btn{margin-top:auto}
+.topbar{gap:10px 14px}
+.topbar h1{min-width:0;line-height:1.25}
+.top-actions{justify-content:flex-end}
+.top-actions .btn{white-space:nowrap}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:10px}
+.table-wrap table{min-width:680px}
+td,th{vertical-align:middle}
+td .actions{margin-top:0}
+.actions{align-items:center}
+.btn{line-height:1.3}
+.nav-item{line-height:1.35}
+.card > h2 + .muted,.card > h3 + .muted{margin-top:2px}
+.form label{margin:10px 0}
+.live-item{line-height:1.45;word-break:break-word}
+.live-item span:nth-child(2){flex:1;min-width:0}
+.chart{overflow:hidden;padding-bottom:26px}
+.legend{flex-wrap:wrap;row-gap:6px}
+.modal-card{margin:auto}
+.timeline div{line-height:1.5}
+code.url{line-height:1.55}
+.range-group{flex-wrap:wrap}
+@media(max-width:820px){
+  .top-actions{justify-content:flex-start;width:100%}
+  .top-actions .btn{padding:8px 11px;font-size:12.5px}
+  .section-head span{margin-left:0;text-align:left;width:100%}
+  .metric{min-height:0}
+  .table-wrap table{min-width:600px}
+  .card{padding:16px}
+  .steps{gap:12px}
+}
+/* landing page preview */
+.preview-frame{margin:14px auto 0;border:10px solid #0f172a;border-radius:34px;overflow:hidden;width:320px;max-width:92vw;height:560px;box-shadow:0 24px 50px rgba(15,23,42,.25)}
+.preview-frame iframe{width:100%;height:100%;border:0;display:block}
+.compare-row{display:grid;grid-template-columns:170px 1fr 90px;gap:12px;align-items:center;padding:7px 0;font-size:13.5px}
+.compare-bar{height:14px;background:#eef3f8;border-radius:99px;overflow:hidden}
+.compare-bar i{display:block;height:100%;background:linear-gradient(90deg,#0a84ff,#22c55e);border-radius:99px}
+@media(max-width:640px){.compare-row{grid-template-columns:110px 1fr 70px}}

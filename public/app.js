@@ -79,10 +79,17 @@ function renderNav() {
 }
 async function go(section) {
   state.section = section;
+  const seq = (state.navSeq = (state.navSeq || 0) + 1);
   $('#pageTitle').textContent = TITLES[section];
   renderNav(); closeSidebar(); loading();
-  try { await VIEWS[section](); }
-  catch (e) { $('#content').innerHTML = `<div class="card">${empty('⚠️', e.message)}</div>`; }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  try {
+    await VIEWS[section]();
+    /* A slower earlier view must never paint over the section the user picked last */
+    if (seq !== state.navSeq) return go(state.section);
+  } catch (e) {
+    if (seq === state.navSeq) $('#content').innerHTML = `<div class="card">${empty('⚠️', e.message)}</div>`;
+  }
 }
 function closeSidebar() { $('#sidebar').classList.remove('open'); $('#scrim').classList.remove('show'); }
 $('#menuBtn').onclick = () => { $('#sidebar').classList.add('open'); $('#scrim').classList.add('show'); };
@@ -194,8 +201,14 @@ window.go = go;
 
 VIEWS.campaigns = async () => {
   const d = await api('/api/campaigns?' + rangeQS());
+  const maxJoins = Math.max(1, ...d.campaigns.map((c) => c.verifiedJoins));
   $('#content').innerHTML = `
   <div class="card"><h3>📊 Daily Performance (14 days)</h3>${barChart(d.series)}</div>
+  ${d.campaigns.length ? `<div class="card"><h3>🏆 Campaign Comparison — Verified Joins</h3>
+    ${[...d.campaigns].sort((a, b) => b.verifiedJoins - a.verifiedJoins).map((c) => `
+    <div class="compare-row"><span><b>${esc(c.campaign)}</b></span>
+      <span class="compare-bar"><i style="width:${Math.round((c.verifiedJoins / maxJoins) * 100)}%"></i></span>
+      <span>${c.verifiedJoins} joins · ${c.telegramClicks} clicks</span></div>`).join('')}</div>` : ''}
   <div class="card"><h2>Campaign Breakdown</h2>
   <p class="muted">Meta metrics come from Marketing API sync; landing views, Telegram clicks and verified joins are tracked by this engine.</p>
   ${d.campaigns.length ? `<div class="table-wrap"><table><thead><tr>
@@ -264,6 +277,7 @@ VIEWS.pages = async () => {
       <td>${pg.stats.visitors}</td><td>${pg.stats.clicks}</td><td><b>${pg.stats.joins}</b></td>
       <td><div class="actions" style="margin:0">
         <button class="btn small" data-copy="${esc(base + '/p/' + pg.slug)}">Copy URL</button>
+        <button class="btn small" data-preview="${esc(pg.slug)}">📱 Preview</button>
         <button class="btn small" data-edit="${pg.id}">Edit</button>
         <button class="btn small" data-dup="${pg.id}">Duplicate</button>
         <button class="btn small" data-toggle="${pg.id}">${pg.active ? 'Deactivate' : 'Activate'}</button>
@@ -295,6 +309,12 @@ VIEWS.pages = async () => {
     });
   $('#newPageBtn').onclick = () => pageForm();
   document.querySelectorAll('[data-copy]').forEach((b) => b.onclick = async () => { await navigator.clipboard.writeText(b.dataset.copy); toast('URL copied'); });
+  document.querySelectorAll('[data-preview]').forEach((b) => b.onclick = () => {
+    openModal(`<h2>📱 Mobile Preview</h2><p class="muted">Exactly what ad visitors see on their phone.</p>
+      <div class="preview-frame"><iframe src="/p/${esc(b.dataset.preview)}" title="Landing page preview"></iframe></div>
+      <div class="actions"><a class="btn" href="/p/${esc(b.dataset.preview)}" target="_blank" rel="noopener">Open Full Page</a>
+      <button class="btn" onclick="closeModal()">Close</button></div>`);
+  });
   document.querySelectorAll('[data-edit]').forEach((b) => b.onclick = () => pageForm(d.items.find((x) => x.id === b.dataset.edit)));
   document.querySelectorAll('[data-dup]').forEach((b) => b.onclick = async () => { await api(`/api/pages/${b.dataset.dup}/duplicate`, { method: 'POST', body: {} }); toast('Page duplicated'); go('pages'); });
   document.querySelectorAll('[data-toggle]').forEach((b) => b.onclick = async () => {
@@ -346,7 +366,8 @@ VIEWS.bots = async () => {
 };
 
 VIEWS.channels = async () => {
-  const [d, bots] = await Promise.all([api('/api/channels'), api('/api/bots')]);
+  const [d, bots, jr, logs] = await Promise.all([api('/api/channels'), api('/api/bots'),
+    api('/api/join-requests').catch(() => ({ requests: [] })), api('/api/logs').catch(() => ({ logs: [] }))]);
   $('#content').innerHTML = `<div class="card"><h2>Telegram Channels</h2>
   <p class="muted">Add your bot as a channel <b>Administrator</b> first (with “Invite users” permission), then link the channel by Chat ID. Find the Chat ID by forwarding a channel message to @userinfobot, or from the channel link in Telegram Web (the -100… number).</p>
   <div class="actions" style="margin:0 0 16px"><button class="btn primary" id="newChannelBtn">＋ Link Channel</button></div>
@@ -360,7 +381,27 @@ VIEWS.channels = async () => {
         <button class="btn small danger-soft" data-del="${c.id}">Unlink</button>
       </div></td></tr>`).join('')}</tbody></table></div>`
     : empty('📣', 'No channels linked yet.')}
-  </div>`;
+  </div>
+  <div class="card"><h3>🙋 Pending Join Requests</h3>
+  ${jr.requests.length ? `<div class="table-wrap"><table><thead><tr><th>User</th><th>Channel</th><th>Requested</th><th>Attribution</th><th>Actions</th></tr></thead><tbody>
+    ${jr.requests.map((r) => `<tr><td>${r.username ? '@' + esc(r.username) : '<span class="muted">no username</span>'}</td>
+      <td>${esc(r.channel)}</td><td>${fmtTime(r.ts)}</td><td>${esc(r.attribution.replace(/_/g, ' '))}</td>
+      <td>${r.canAct ? `<button class="btn small green" data-approve="${r.id}">Approve</button>
+        <button class="btn small danger-soft" data-decline="${r.id}">Decline</button>` : '<span class="muted">act in Telegram</span>'}</td></tr>`).join('')}
+    </tbody></table></div>` : empty('🙋', 'No pending join requests. If your channel uses join requests, they will appear here for one-click approval.')}
+  </div>
+  <div class="card"><h3>🧾 Recent Bot & Channel Activity</h3>
+  ${logs.logs.length ? logs.logs.slice(0, 15).map((l) => `<div class="live-item">
+    <span class="live-dot ${l.level === 'error' ? 'failed' : 'sent'}"></span>
+    <span><code>${esc(l.action)}</code> ${esc(l.detail)}</span><time>${fmtTime(l.ts)}</time></div>`).join('')
+    : empty('🧾', 'No activity yet.')}</div>`;
+  document.querySelectorAll('[data-approve],[data-decline]').forEach((b) => b.onclick = async () => {
+    const action = b.dataset.approve ? 'approve' : 'decline';
+    const id = b.dataset.approve || b.dataset.decline;
+    b.disabled = true;
+    try { const r = await api(`/api/join-requests/${id}/${action}`, { method: 'POST', body: {} }); toast(r.message); go('channels'); }
+    catch (e) { toast(e.message, true); b.disabled = false; }
+  });
   const channelForm = (c = {}) => formModal(c.id ? 'Edit Channel' : 'Link Telegram Channel',
     'Verification checks the bot is really an admin — no fake “linked” status.',
     [{ name: 'name', label: 'Channel name', value: c.name, placeholder: 'CYBER TAMILAN VIP' },
@@ -503,7 +544,7 @@ VIEWS['url-builder'] = async () => {
 VIEWS.reports = async () => {
   const d = await api('/api/reports?type=summary&' + rangeQS());
   const m = d.metrics;
-  const types = [['summary', 'Summary'], ['daily', 'Daily (30d)'], ['pages', 'Landing Pages'], ['joins', 'Telegram Joins'], ['capi', 'Meta CAPI']];
+  const types = [['summary', 'Summary'], ['daily', 'Daily (30d)'], ['weekly', 'Weekly (12 weeks)'], ['monthly', 'Monthly (12 months)'], ['pages', 'Landing Pages'], ['joins', 'Telegram Joins'], ['capi', 'Meta CAPI']];
   $('#content').innerHTML = `
   <div class="grid grid-4">
     <div class="metric"><div class="label">VISITORS</div><div class="value">${m.visitors}</div><div class="sub">${m.uniqueVisitors} unique</div></div>
@@ -532,7 +573,13 @@ VIEWS.settings = async () => {
         <label>Revenue per verified join (for ROAS)<input name="revenuePerJoin" type="number" step="0.01" min="0" value="${s.revenuePerJoin}"></label>
         <div class="actions"><button class="btn primary" type="submit">Save Settings</button></div>
       </form>
-      <p class="muted">Public URL: <code>${esc(boot.publicUrl || location.origin)}</code>${boot.publicUrl ? '' : ' (set PUBLIC_URL env for webhooks & absolute URLs)'}</p>
+      <p class="muted">Public URL: <code>${esc(boot.publicUrl || location.origin)}</code>${boot.publicUrl ? '' : ' (set PUBLIC_URL env for webhooks & absolute URLs)'}<br>
+      Database: <b>${esc({ mongodb: 'MongoDB Atlas', redis: 'Upstash Redis', file: 'Local JSON file' }[boot.storage] || boot.storage || 'file')}</b>${boot.serverless && boot.storage === 'file' ? ' ⚠ serverless file storage resets — connect MongoDB or Redis' : ''}</p>
+      <form class="form" id="passwordForm">
+        <label>Current password<input name="currentPassword" type="password" required autocomplete="current-password"></label>
+        <label>New password (8+ characters)<input name="newPassword" type="password" required minlength="8" autocomplete="new-password"></label>
+        <div class="actions"><button class="btn" type="submit">Change My Password</button></div>
+      </form>
       <div class="actions">
         <a class="btn" href="/api/backup">⬇ Download Database Backup</a>
         <button class="btn danger-soft" id="resetBtn2">Reset Tracking Data</button>
@@ -558,6 +605,12 @@ VIEWS.settings = async () => {
   $('#settingsForm').onsubmit = async (e) => {
     e.preventDefault(); const fd = new FormData(e.target);
     try { await api('/api/settings', { method: 'PUT', body: Object.fromEntries(fd.entries()) }); toast('Settings saved'); }
+    catch (err) { toast(err.message, true); }
+  };
+  $('#passwordForm').onsubmit = async (e) => {
+    e.preventDefault(); const fd = new FormData(e.target);
+    try { const r = await api('/api/auth/change-password', { method: 'POST', body: Object.fromEntries(fd.entries()) });
+      toast(r.message); e.target.reset(); }
     catch (err) { toast(err.message, true); }
   };
   $('#resetBtn2').onclick = () => $('#resetBtn').click();
