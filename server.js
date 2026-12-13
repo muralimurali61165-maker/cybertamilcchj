@@ -266,11 +266,12 @@ async function tg(bot, method, params = {}) {
 }
 
 /* ---------------- Meta CAPI ---------------- */
-async function sendCapiEvent({ eventName, eventId, sourceUrl, visitor, customData = {}, test = false }) {
+async function sendCapiEvent({ eventName, eventId, sourceUrl, visitor, customData = {}, test = false, userData = null }) {
   const record = { id: uid('capi_'), ts: nowISO(), eventName, eventId, sourceUrl: sourceUrl || '',
-    visitorId: visitor ? visitor.id : null, status: 'pending', retries: 0, response: '', test: !!test };
+    visitorId: visitor ? visitor.id : null, status: 'pending', retries: 0, response: '', test: !!test,
+    userData: userData || undefined };
   db.capiEvents.unshift(record); db.capiEvents = db.capiEvents.slice(0, 5000); save();
-  return deliverCapi(record, { visitor, customData });
+  return deliverCapi(record, { visitor, customData, userData });
 }
 async function deliverCapi(record, ctx = {}) {
   const token = decrypt(db.meta.capiTokenEnc);
@@ -280,7 +281,7 @@ async function deliverCapi(record, ctx = {}) {
     return record;
   }
   const v = ctx.visitor || db.visitors.find((x) => x.id === record.visitorId);
-  const userData = {};
+  const userData = { ...(record.userData || {}), ...(ctx.userData || {}) };
   if (v) {
     if (v.ip) userData.client_ip_address = v.ip;
     if (v.ua) userData.client_user_agent = v.ua;
@@ -298,7 +299,11 @@ async function deliverCapi(record, ctx = {}) {
       signal: AbortSignal.timeout(15000)
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.error) throw new Error((data.error && data.error.message) || `Meta API error (${res.status})`);
+    if (!res.ok || data.error) {
+      const err = data.error || {};
+      throw new Error([err.message, err.error_user_title, err.error_user_msg,
+        err.error_subcode ? `subcode ${err.error_subcode}` : ''].filter(Boolean).join(' — ') || `Meta API error (${res.status})`);
+    }
     record.status = 'sent'; record.response = `events_received=${data.events_received ?? ''} fbtrace_id=${data.fbtrace_id ?? ''}`;
     db.meta.capiStatus = 'connected'; db.meta.capiCheckedAt = nowISO(); db.meta.capiMessage = 'Last event accepted by Meta';
   } catch (e) {
@@ -791,8 +796,13 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { meta: publicMeta(), setup: setupStatus() });
       }
       if (p === '/api/meta-settings/test' && method === 'POST') {
+        /* Meta rejects CAPI events with empty user_data ("Invalid parameter"),
+           so the test event carries the admin's hashed ID + IP/UA like a real event. */
         const record = await sendCapiEvent({ eventName: 'Lead', eventId: uid('test_'), sourceUrl: PUBLIC_URL || 'https://example.com', test: true,
-          customData: { content_name: 'CAPI connection test' } });
+          customData: { content_name: 'CAPI connection test' },
+          userData: { client_ip_address: clientIp(req),
+            client_user_agent: String(req.headers['user-agent'] || 'Mozilla/5.0').slice(0, 300),
+            external_id: [sha256('admin:' + user.email)] } });
         return sendJSON(res, record.status === 'sent' ? 200 : 400,
           { status: record.status, message: record.response, meta: publicMeta() });
       }
