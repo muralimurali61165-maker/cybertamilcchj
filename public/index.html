@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meta · Telegram Attribution Engine</title>
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='44' fill='%230a84ff'/%3E%3Ctext x='50' y='66' font-size='52' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'%3E∞%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<div id="authView" class="auth-wrap" hidden>
+  <form id="authForm" class="auth-card">
+    <div class="brand"><span class="brand-mark">∞</span><div><strong>Meta · Telegram</strong><small>ATTRIBUTION ENGINE</small></div></div>
+    <h1 id="authTitle">Admin Login</h1>
+    <p id="authSub" class="muted">Sign in to manage your funnel.</p>
+    <label id="nameField" hidden>Your name<input name="name" autocomplete="name" placeholder="Admin"></label>
+    <label>Email<input name="email" type="email" required autocomplete="email" placeholder="you@example.com"></label>
+    <label>Password<input name="password" type="password" required minlength="8" autocomplete="current-password" placeholder="••••••••"></label>
+    <button class="btn primary big" type="submit" id="authBtn">Login</button>
+    <p id="authError" class="error"></p>
+  </form>
+</div>
+
+<div id="appView" class="layout" hidden>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><span class="brand-mark">∞</span><div><strong>Meta · Telegram</strong><small>ATTRIBUTION ENGINE</small></div></div>
+    <nav id="nav"></nav>
+    <div class="engine-status"><span class="dot"></span> Engine Active <b>ONLINE</b></div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Menu">☰</button>
+      <h1 id="pageTitle">Dashboard &amp; Attribution Funnel</h1>
+      <div class="top-actions">
+        <div class="range-group" id="rangeGroup">
+          <button data-range="today">Today</button><button data-range="7d">Last 7 Days</button>
+          <button data-range="30d">30 Days</button><button data-range="all" class="active">All Time</button>
+        </div>
+        <span class="custom-range"><input type="date" id="fromDate"><input type="date" id="toDate"><button class="btn small" id="customBtn">Custom</button></span>
+        <button class="icon-btn" id="refreshBtn" title="Refresh">↻</button>
+        <button class="btn danger-soft" id="resetBtn">Reset Data</button>
+        <button class="btn primary" id="createPageBtn">＋ Create Landing Page</button>
+        <button class="btn" id="urlBuilderBtn">🔗 Campaign URL Builder</button>
+        <button class="btn danger-soft" id="logoutBtn">Logout</button>
+      </div>
+    </header>
+    <section id="content" class="content"></section>
+  </main>
+</div>
+
+<div id="modal" class="modal" hidden><div class="modal-card" id="modalCard"></div></div>
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
