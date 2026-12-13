@@ -157,3 +157,36 @@ code.url{line-height:1.55}
 .compare-bar{height:14px;background:#eef3f8;border-radius:99px;overflow:hidden}
 .compare-bar i{display:block;height:100%;background:linear-gradient(90deg,#0a84ff,#22c55e);border-radius:99px}
 @media(max-width:640px){.compare-row{grid-template-columns:110px 1fr 70px}}
+
+/* ===== v1.2 critical fixes ===== */
+/* BUG FIX: .auth-wrap/.layout display:flex was overriding the hidden attribute,
+   so login screen and dashboard stacked on top of each other while scrolling. */
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{overflow-x:hidden}
+.auth-wrap{overflow:hidden}
+/* dark mode */
+body.dark{--ink:#e8eef7;--muted:#9db0c7;--line:#24344a;--bg:#0b1220;--card:#111c2e;--shadow:0 6px 24px rgba(0,0,0,.35)}
+body.dark .sidebar,body.dark .topbar,body.dark .metric,body.dark .card,body.dark .auth-card,body.dark .modal-card{background:var(--card);color:var(--ink)}
+body.dark .nav-item{color:#c4d3e6}body.dark .nav-item:hover{background:#182740}body.dark .nav-item.active{background:#14304f}
+body.dark .btn{background:#16243a;color:#dbe7f5;border-color:var(--line)}
+body.dark .btn.primary{color:#fff}body.dark .btn.green{color:#fff}
+body.dark input,body.dark select,body.dark textarea{background:#0e1930!important;color:var(--ink);border-color:var(--line)}
+body.dark .range-group{background:#16243a}body.dark .icon-btn{background:#16243a;color:var(--ink)}
+body.dark td{border-bottom-color:#1c2c44}body.dark .live-item{border-bottom-color:#1c2c44}
+body.dark .step{background:linear-gradient(180deg,#10241a,#111c2e)}body.dark .step.pending{background:linear-gradient(180deg,#10203a,#111c2e)}
+body.dark code.url{background:#0e1930}body.dark .compare-bar{background:#1c2c44}
+body.dark .auth-wrap{background:linear-gradient(150deg,#0b1220,#0d2018)}
+/* mobile tables: actions wrap instead of cutting off */
+@media(max-width:820px){
+  .table-wrap table{min-width:540px}
+  td .actions{flex-direction:row;flex-wrap:wrap}
+  .topbar h1{order:0}
+}
+/* setup wizard */
+.wizard{display:grid;gap:10px;margin:14px 0}
+.wizard-step{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:13px;padding:13px 15px}
+.wizard-step .n{width:28px;height:28px;flex:0 0 28px;border-radius:50%;display:grid;place-items:center;font-weight:800;background:#e8f3ff;color:var(--blue-d)}
+.wizard-step.done .n{background:#dcfce7;color:var(--green)}
+.wizard-step b{display:block}.wizard-step span{color:var(--muted);font-size:13px;line-height:1.5}
+.search-box{width:100%;max-width:360px;padding:11px 14px;border:1.5px solid var(--line);border-radius:12px;background:#fbfdff;margin:0 0 14px}

@@ -108,6 +108,13 @@ $('#customBtn').onclick = () => {
   go(state.section);
 };
 $('#refreshBtn').onclick = () => go(state.section);
+if (localStorage.getItem('mt_theme') === 'dark') document.body.classList.add('dark');
+$('#themeBtn').onclick = () => {
+  const dark = document.body.classList.toggle('dark');
+  localStorage.setItem('mt_theme', dark ? 'dark' : 'light');
+  $('#themeBtn').textContent = dark ? '☀️' : '🌙';
+};
+if (document.body.classList.contains('dark')) $('#themeBtn').textContent = '☀️';
 $('#urlBuilderBtn').onclick = () => go('url-builder');
 $('#createPageBtn').onclick = () => { go('pages').then(() => setTimeout(() => { const b = $('#newPageBtn'); if (b) b.click(); }, 350)); };
 $('#logoutBtn').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); location.reload(); };
@@ -250,6 +257,7 @@ VIEWS.journeys = async () => {
   const d = await api('/api/journeys?limit=60');
   $('#content').innerHTML = `<div class="card"><h2>User Journeys</h2>
   <p class="muted">Ad click → landing visit → Telegram CTA → unique invite link → bot-verified join → CAPI conversion. Clicks are never counted as joins.</p>
+  <input class="search-box" id="journeySearch" placeholder="🔍 Search visitor, page, campaign, status…">
   ${d.journeys.length ? `<div class="table-wrap"><table><thead><tr><th>Visitor</th><th>Landing Page</th><th>Campaign / UTM</th>
     <th>Visited</th><th>TG Click</th><th>Join Status</th><th>Journey</th></tr></thead><tbody>
     ${d.journeys.map((j, i) => `<tr><td><code>${esc(j.visitorKey)}</code><br><small class="muted">${j.consent ? 'consent ✓' : 'no consent'}${j.fbclid ? ' · fbclid ✓' : ''}</small></td>
@@ -261,6 +269,13 @@ VIEWS.journeys = async () => {
         `<div class="${t.done ? 'done' : ''}">${esc(t.step)}${t.ts ? ' · ' + fmtTime(t.ts) : ''}</div>`).join('')}</div></td></tr>`).join('')}
     </tbody></table></div>` : empty('🧭', 'No visitors yet. Publish a landing page and send traffic to its campaign URL.')}
   </div>`;
+  const search = $('#journeySearch');
+  if (search) search.oninput = () => {
+    const q = search.value.toLowerCase();
+    document.querySelectorAll('#content tbody tr').forEach((row) => {
+      row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  };
 };
 
 VIEWS.pages = async () => {
@@ -268,7 +283,11 @@ VIEWS.pages = async () => {
   const base = d.publicUrl || location.origin;
   $('#content').innerHTML = `<div class="card"><h2>Landing Pages</h2>
   <p class="muted">Each page has independent tracking, consent banner, Meta Pixel and unique-invite Telegram attribution.</p>
-  <div class="actions" style="margin:0 0 16px"><button class="btn primary" id="newPageBtn">＋ Create Landing Page</button></div>
+  <div class="actions" style="margin:0 0 16px"><button class="btn primary" id="newPageBtn">＋ Create Landing Page</button>
+  <span class="muted" style="font-weight:700">Templates:</span>
+  <button class="btn small" data-template="vip">👑 VIP Channel</button>
+  <button class="btn small" data-template="signals">📈 Free Signals</button>
+  <button class="btn small" data-template="course">🎓 Free Course</button></div>
   ${d.items.length ? `<div class="table-wrap"><table><thead><tr><th>Page</th><th>URL</th><th>Status</th>
     <th>Visitors</th><th>Clicks</th><th>Joins</th><th>Actions</th></tr></thead><tbody>
     ${d.items.map((pg) => `<tr><td><b>${esc(pg.name)}</b><br><small class="muted">${esc(pg.headline)}</small></td>
@@ -308,6 +327,15 @@ VIEWS.pages = async () => {
       toast('Landing page saved'); go('pages');
     });
   $('#newPageBtn').onclick = () => pageForm();
+  const TEMPLATES = {
+    vip: { name: 'VIP Channel Funnel', headline: 'Join Our VIP Telegram Channel 👑', badge: '🔥 LIMITED SEATS',
+      description: 'Premium updates, early alerts and a private community.\nTap below to join instantly — free entry today.', ctaText: 'Join VIP Channel ✈️', accent: '#0a84ff' },
+    signals: { name: 'Free Signals Funnel', headline: 'Get Free Daily Signals on Telegram 📈', badge: '✅ 100% FREE',
+      description: 'Daily market updates and free signals straight to your phone.\nNo spam. Leave anytime.', ctaText: 'Get Free Signals ✈️', accent: '#0a9d58' },
+    course: { name: 'Free Course Funnel', headline: 'Join the Free Course Community 🎓', badge: '🎁 FREE COURSE',
+      description: 'Step-by-step lessons, live doubt sessions and study materials.\nJoin the Telegram community to start learning.', ctaText: 'Join Free Course ✈️', accent: '#7c3aed' }
+  };
+  document.querySelectorAll('[data-template]').forEach((b) => b.onclick = () => pageForm(TEMPLATES[b.dataset.template]));
   document.querySelectorAll('[data-copy]').forEach((b) => b.onclick = async () => { await navigator.clipboard.writeText(b.dataset.copy); toast('URL copied'); });
   document.querySelectorAll('[data-preview]').forEach((b) => b.onclick = () => {
     openModal(`<h2>📱 Mobile Preview</h2><p class="muted">Exactly what ad visitors see on their phone.</p>
@@ -334,7 +362,9 @@ VIEWS.bots = async () => {
   ${d.items.length ? `<div class="table-wrap"><table><thead><tr><th>Bot</th><th>Status</th><th>Join Detection</th><th>Last Checked</th><th>Actions</th></tr></thead><tbody>
     ${d.items.map((b) => `<tr><td><b>${esc(b.name)}</b><br><small class="muted">${esc(b.username || '')}</small></td>
       <td>${statusPill(b.status)}<br><small class="muted">${esc(b.statusMessage)}</small></td>
-      <td>${b.webhookSet ? '<span class="pill">Webhook active</span>' : '<span class="pill grey">Webhook not set</span>'}</td>
+      <td>${b.webhookSet ? '<span class="pill">Webhook active</span>' : '<span class="pill grey">Webhook not set</span>'}
+        ${b.pendingUpdates ? `<br><small class="muted">${b.pendingUpdates} pending updates</small>` : ''}
+        ${b.webhookError ? `<br><small class="error">${esc(b.webhookError)}</small>` : ''}</td>
       <td>${fmtTime(b.lastCheckedAt)}</td>
       <td><div class="actions" style="margin:0">
         <button class="btn small" data-verify="${b.id}">Verify</button>
@@ -435,6 +465,15 @@ VIEWS.pixel = async () => {
   <p class="muted">Browser Pixel + server Conversions API share the same <code>event_id</code>, so Meta deduplicates them.
   Access tokens are encrypted on the server and never sent to the browser. Leave token fields blank to keep the saved token.</p>
   <p>CAPI status: ${statusPill(meta.capiStatus)} <span class="muted">${esc(meta.capiMessage || '')} ${meta.capiCheckedAt ? '· ' + fmtTime(meta.capiCheckedAt) : ''}</span></p>
+  <div class="wizard">
+    ${[['Create Meta Business + Ad Account', 'business.facebook.com → create Business account, then Ads Manager → create ad account (currency INR, timezone Asia/Kolkata).', !!meta.adAccountId],
+       ['Create Pixel (Dataset)', 'Events Manager → Connect Data Sources → Web → Meta Pixel → name it and copy the Pixel ID into the form below.', !!meta.pixelId],
+       ['Generate CAPI Access Token', 'Events Manager → your Pixel → Settings → Conversions API → Generate access token → paste below (stored encrypted).', meta.hasCapiToken],
+       ['Ads token for spend sync', 'Business Settings → System Users → add system user, assign ad account, generate token with ads_read → paste below.', meta.hasAdsToken],
+       ['Send Test Event + Sync Insights', 'Save settings, click Send Test Event, confirm in Events Manager → Test Events, then Sync Meta Insights.', meta.capiStatus === 'connected']]
+      .map(([t, d, done], i) => `<div class="wizard-step ${done ? 'done' : ''}"><span class="n">${done ? '✓' : i + 1}</span>
+        <div><b>${t}</b><span>${d}</span></div></div>`).join('')}
+  </div>
   <form class="form" id="metaForm"><div class="form-grid">
     <label>Meta Pixel ID<input name="pixelId" value="${esc(meta.pixelId)}" placeholder="123456789012345"></label>
     <label>Ad Account ID<input name="adAccountId" value="${esc(meta.adAccountId)}" placeholder="act_123456789 (numbers only ok)"></label>
