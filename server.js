@@ -724,7 +724,7 @@ color:#e2e8f0;border-radius:18px;padding:16px;font-size:13px;line-height:1.55;bo
 #accept{background:#22c55e;color:#fff}#decline{background:#334155;color:#e2e8f0}
 @media(max-width:480px){.card{padding:30px 22px 26px;border-radius:26px}h1{font-size:25px}}
 </style></head><body>
-<div class="orb a"></div><div class="orb b"></div>
+<link rel="preconnect" href="https://t.me"><div class="orb a"></div><div class="orb b"></div>
 <main class="card">
 <div class="logo-wrap">${page.logoUrl ? `<img class="logo" src="${esc(page.logoUrl)}" alt="">` : '<div class="logo-fallback">✈</div>'}<span class="live-dot"></span></div>
 ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
@@ -732,6 +732,7 @@ ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
 <p>${esc(page.description || '')}</p>
 <button class="cta" id="joinBtn">${esc(page.ctaText || 'Join Telegram Channel')} →</button>
 <div class="sub" id="countdown" style="font-weight:700;color:#0a7a43"></div>
+<a id="fallbackLink" href="#" target="_blank" rel="noopener" style="display:none;margin-top:12px;font-weight:800;color:#0a7a43;text-decoration:underline">Telegram open aagala-na, inga click pannunga →</a>
 <div class="trust"><span>✓ Free to join</span><span>✓ Instant access</span>${channel && channel.memberCount ? `<span>👥 ${Number(channel.memberCount).toLocaleString('en-IN')} members</span>` : ''}</div>
 <div class="sub">${esc(channel ? channel.name : '')}${page.footerText ? ' · ' + esc(page.footerText) : ''}</div>
 </main>
@@ -764,6 +765,23 @@ ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
  var prepared=null, joined=false;
  fetch('/api/track/prepare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug})})
  .then(function(r){return r.json()}).then(function(d){ if(d&&d.redirectUrl) prepared=d; }).catch(function(){});
+ function openTelegram(url){
+   /* Mobile: try Telegram app deep link first, fall back to https link.
+      If the in-app browser (FB/IG) shows a blank page / blocks redirect,
+      a manual fallback link appears so the user is never stuck. */
+   var fb=document.getElementById('fallbackLink');
+   fb.href=url;
+   setTimeout(function(){ if(!document.hidden){ fb.style.display='inline-block';
+     document.getElementById('countdown').textContent=''; } },2500);
+   var m=url.match(/t\.me\/(\+|joinchat\/)([A-Za-z0-9_-]+)/);
+   var isMobile=/Android|iPhone|iPad/i.test(navigator.userAgent);
+   if(isMobile&&m){
+     location.href='tg://join?invite='+m[2];
+     setTimeout(function(){ if(!document.hidden) location.href=url; },1200);
+   } else {
+     location.href=url;
+   }
+ }
  function goTelegram(){
    if(joined) return; joined=true;
    var btn=document.getElementById('joinBtn'); btn.disabled=true; btn.textContent='Opening Telegram…';
@@ -773,12 +791,12 @@ ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
      /* tracking fires in background via beacon — redirect happens NOW */
      try{ navigator.sendBeacon('/api/track/click',new Blob([payload],{type:'application/json'})); }catch(e){}
      if(window.fbq&&consent==='yes') fbq('track','Lead',{},{eventID:prepared.eventId});
-     location.href=prepared.redirectUrl; return;
+     openTelegram(prepared.redirectUrl); return;
    }
    fetch('/api/track/click',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,keepalive:true})
    .then(function(r){return r.json()}).then(function(d){
      if(window.fbq&&consent==='yes') fbq('track',d.pixelEvent||'Lead',{},{eventID:d.eventId});
-     location.href=d.redirectUrl;
+     openTelegram(d.redirectUrl);
    }).catch(function(){ joined=false; btn.disabled=false; btn.textContent='Try Again'; });
  }
  document.getElementById('joinBtn').onclick=goTelegram;
