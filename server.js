@@ -79,7 +79,7 @@ const EMPTY_DB = () => ({
           capiStatus: 'not_configured', capiCheckedAt: null, capiMessage: '', insightsSyncedAt: null },
   settings: { currency: 'INR', revenuePerJoin: 0, brandName: 'Meta · Telegram Attribution Engine', joinMode: 'direct' },
   visitors: [], clicks: [], joins: [], leaves: [], capiEvents: [],
-  urlHistory: [], insights: [], logs: [], media: []
+  urlHistory: [], insights: [], logs: [], media: [], preparedInvites: []
 });
 let db;
 try { db = Object.assign(EMPTY_DB(), JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
@@ -143,7 +143,7 @@ async function ensureDbLoaded(force = false) {
     if (data) { db = Object.assign(EMPTY_DB(), data);
       db.meta = Object.assign(EMPTY_DB().meta, data.meta || {});
       db.settings = Object.assign(EMPTY_DB().settings, data.settings || {});
-      if (!Array.isArray(db.media)) db.media = []; }
+      if (!Array.isArray(db.media)) db.media = []; if (!Array.isArray(db.preparedInvites)) db.preparedInvites = []; }
     dbLoaded = true;
   } catch (e) { console.error(`[${storageName} load]`, e.message); }
 }
@@ -731,6 +731,7 @@ ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
 <h1>${esc(page.headline || page.name)}</h1>
 <p>${esc(page.description || '')}</p>
 <button class="cta" id="joinBtn">${esc(page.ctaText || 'Join Telegram Channel')} →</button>
+<div class="sub" id="countdown" style="font-weight:700;color:#0a7a43"></div>
 <div class="trust"><span>✓ Free to join</span><span>✓ Instant access</span>${channel && channel.memberCount ? `<span>👥 ${Number(channel.memberCount).toLocaleString('en-IN')} members</span>` : ''}</div>
 <div class="sub">${esc(channel ? channel.name : '')}${page.footerText ? ' · ' + esc(page.footerText) : ''}</div>
 </main>
@@ -758,14 +759,38 @@ ${page.badge ? `<span class="badge">● ${esc(page.badge)}</span>` : ''}
  document.getElementById('accept').onclick=function(){consent='yes';localStorage.setItem('mt_consent','yes');document.getElementById('consent').style.display='none';trackVisit();};
  document.getElementById('decline').onclick=function(){consent='no';localStorage.setItem('mt_consent','no');document.getElementById('consent').style.display='none';trackVisit();};
  if(consent!==null) trackVisit();
- document.getElementById('joinBtn').onclick=function(){
-   var btn=this; btn.disabled=true; btn.textContent='Opening Telegram…';
-   fetch('/api/track/click',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,visitorId:visitorId,utm:utm,fbclid:q.get('fbclid')||''})})
+ /* INSTANT REDIRECT: pre-create the unique invite link in the background while
+    the user reads the page, so the Join click redirects with zero waiting. */
+ var prepared=null, joined=false;
+ fetch('/api/track/prepare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug})})
+ .then(function(r){return r.json()}).then(function(d){ if(d&&d.redirectUrl) prepared=d; }).catch(function(){});
+ function goTelegram(){
+   if(joined) return; joined=true;
+   var btn=document.getElementById('joinBtn'); btn.disabled=true; btn.textContent='Opening Telegram…';
+   var payload=JSON.stringify({slug:slug,visitorId:visitorId,utm:utm,fbclid:q.get('fbclid')||'',
+     preparedId:prepared?prepared.preparedId:''});
+   if(prepared&&prepared.redirectUrl){
+     /* tracking fires in background via beacon — redirect happens NOW */
+     try{ navigator.sendBeacon('/api/track/click',new Blob([payload],{type:'application/json'})); }catch(e){}
+     if(window.fbq&&consent==='yes') fbq('track','Lead',{},{eventID:prepared.eventId});
+     location.href=prepared.redirectUrl; return;
+   }
+   fetch('/api/track/click',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,keepalive:true})
    .then(function(r){return r.json()}).then(function(d){
      if(window.fbq&&consent==='yes') fbq('track',d.pixelEvent||'Lead',{},{eventID:d.eventId});
-     setTimeout(function(){ location.href=d.redirectUrl; }, window.fbq?350:0);
-   }).catch(function(){ btn.disabled=false; btn.textContent='Try Again'; });
- };
+     location.href=d.redirectUrl;
+   }).catch(function(){ joined=false; btn.disabled=false; btn.textContent='Try Again'; });
+ }
+ document.getElementById('joinBtn').onclick=goTelegram;
+ /* 5-second auto redirect with visible countdown; manual click skips the wait */
+ var secs=5, cd=document.getElementById('countdown');
+ function tick(){
+   if(joined) return;
+   if(secs<=0){ cd.textContent='Opening Telegram…'; goTelegram(); return; }
+   cd.textContent='⏳ Telegram-ku automatic-a pogum: '+secs+'s';
+   secs--; setTimeout(tick,1000);
+ }
+ tick();
 })();
 </script></body></html>`;
 }
@@ -833,6 +858,32 @@ async function handleRequest(req, res) {
       res.setHeader('Set-Cookie', `mt_vid=${encodeURIComponent(visitorKey)}; Path=/; Max-Age=${180 * 86400}; SameSite=Lax${isHttps(req) ? '; Secure' : ''}`);
       return sendJSON(res, 200, { visitorId: visitor.id, eventId, pixelId: db.meta.pixelId || null });
     }
+
+    if (method === 'POST' && p === '/api/track/prepare') {
+      /* Pre-creates the one-time invite link so the Join click is instant.
+         No click/Lead is recorded here — that happens only on the real click. */
+      if (rateLimited('prepare:' + clientIp(req), 60, 60000)) return sendJSON(res, 429, { error: 'Too many requests' });
+      const b = await readBody(req);
+      const page = db.pages.find((x) => x.slug === b.slug && x.active);
+      if (!page) return sendJSON(res, 404, { error: 'Landing page not found' });
+      const channel = db.channels.find((c) => c.id === page.channelId);
+      const bot = db.bots.find((x) => x.id === (page.botId || (channel && channel.botId)));
+      if (isBotUa(req.headers['user-agent']) || !bot || !channel || !channel.chatId)
+        return sendJSON(res, 200, { preparedId: '', redirectUrl: '' });
+      try {
+        const requestMode = db.settings.joinMode === 'request';
+        const invite = await tg(bot, 'createChatInviteLink', { chat_id: channel.chatId,
+          name: 'prep_' + Date.now().toString(36),
+          ...(requestMode ? { creates_join_request: true } : { member_limit: 1 }),
+          expire_date: Math.floor(Date.now() / 1000) + 7 * 86400 });
+        const prep = { id: uid('prep_'), pageId: page.id, inviteLink: invite.invite_link,
+          eventId: uid('lead_'), ts: nowISO(), used: false };
+        db.preparedInvites = (db.preparedInvites || []).filter((x) =>
+          Date.now() - new Date(x.ts).getTime() < 86400 * 1000);
+        db.preparedInvites.unshift(prep); db.preparedInvites = db.preparedInvites.slice(0, 5000); save();
+        return sendJSON(res, 200, { preparedId: prep.id, redirectUrl: prep.inviteLink, eventId: prep.eventId });
+      } catch (e) { return sendJSON(res, 200, { preparedId: '', redirectUrl: '' }); }
+    }
     if (method === 'POST' && p === '/api/track/click') {
       if (rateLimited('click:' + clientIp(req), 60, 60000)) return sendJSON(res, 429, { error: 'Too many requests' });
       const b = await readBody(req);
@@ -860,14 +911,17 @@ async function handleRequest(req, res) {
         return sendJSON(res, 200, { clickId: recentClick.id, eventId: recentClick.eventId,
           pixelEvent: db.meta.eventMap.click || 'Lead', redirectUrl: dupUrl, duplicate: true });
       }
-      const eventId = uid('lead_');
+      const prep = b.preparedId ? (db.preparedInvites || []).find((x) => x.id === b.preparedId && !x.used && x.pageId === page.id) : null;
+      if (prep) prep.used = true;
+      const eventId = prep ? prep.eventId : uid('lead_');
       const click = { id: uid('clk_'), visitorId: visitor.id, pageId: page.id, ts: nowISO(),
         utm: visitor.utm || b.utm || {}, inviteLink: '', inviteError: '', eventId,
         invalid: botClick ? 'bot_user_agent' : '' };
       let redirectUrl = '';
       /* Exact attribution: one-time invite link unique to this click.
          Telegram returns this invite_link in the chat_member update when the user joins. */
-      if (bot && channel && channel.chatId && !botClick) {
+      if (prep && !botClick) { click.inviteLink = prep.inviteLink; redirectUrl = prep.inviteLink; }
+      else if (bot && channel && channel.chatId && !botClick) {
         try {
           const requestMode = db.settings.joinMode === 'request';
           const invite = await tg(bot, 'createChatInviteLink', { chat_id: channel.chatId,
